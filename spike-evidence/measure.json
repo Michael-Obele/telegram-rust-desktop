@@ -1,0 +1,43 @@
+{
+  "startedAt": "2026-12-11T01:09:34.263Z",
+  "gates": {
+    "auth_mock_flow": {
+      "reachedDialogList": true,
+      "wrongCodeRejectedStaysOnCodeStep": true
+    },
+    "g4_at_open": {
+      "mountedRows": 15
+    },
+    "G4_scroll_browser_chrome": {
+      "fpsAvgApprox": 52,
+      "frames": 1040,
+      "maxFrameMs": 117,
+      "stallsOver100ms": 2,
+      "maxMountedRows": 27,
+      "mountedRowsNow": 20,
+      "passRule": ">=50fps no stall>100ms mounted<=250",
+      "verdict": "CHECK numbers"
+    },
+    "G5_input_browser": {
+      "enterSendVisible": true,
+      "emojiInserted": true,
+      "pasteEventDispatched": true,
+      "rowsBefore": 20,
+      "rowsAfterPaste": 13,
+      "imeComposition": "UNMEASURED needs Michael + installed IME"
+    },
+    "G6_media_ui_browser": {
+      "mediaBubbleClicked": false,
+      "viewerOpened": false,
+      "realCodecs": "UNMEASURED no real media in mock; Q5 needs fixtures"
+    },
+    "screenshots": [
+      "01-dialogs-light.png",
+      "02-chat-10k-light.png",
+      "03-media-viewer.png",
+      "04-chat-dark.png"
+    ]
+  },
+  "errors": [],
+  "finishedAt": "2026-12-11T01:10:05.043Z"
+}
