@@ -196,7 +196,7 @@ fn deterministic_bytes(seed: &str, len: usize) -> Vec<u8> {
     out
 }
 
-fn password_algo() -> Value {
+pub(crate) fn password_algo() -> Value {
     json!({
         "_": "passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow",
         "salt1": deterministic_bytes("connector:getPassword:salt1", 32),
@@ -206,11 +206,12 @@ fn password_algo() -> Value {
     })
 }
 
-/// account.getPassword: no params, no Engine call (the mock always has a
-/// cloud password: auth_submit code 12345 lands in wait_password).
-/// Returns {_: account.password, pFlags.has_password, current_algo,
-/// srp_B, srp_id, hint, new_algo, new_secure_algo, secure_random} with
-/// byte fields as JSON number arrays (C3 converts to Uint8Array).
+/// account.getPassword: no params. Mock engines (engine_info.kind ==
+/// "mock") return the no-password shape (see the is_mock branch);
+/// other engines return {_: account.password, pFlags.has_password,
+/// current_algo, srp_B, srp_id, hint, new_algo, new_secure_algo,
+/// secure_random} with byte fields as JSON number arrays (C3
+/// converts to Uint8Array) for the real TDLib path.
 ///
 /// SRP reality check (webk/src/lib/crypto/srp.ts computeSRP): the JS
 /// path casts current_algo to the SHA256-PBKDF2 algo, validates p/g via
@@ -230,7 +231,33 @@ fn password_algo() -> Value {
 /// password submit computes a proof locally then fails at the
 /// unimplemented auth.checkPassword (400) - a known batch-1 gap, not a
 /// wrong shape. PasswordCard itself only reads hint from this result.
-pub fn account_get_password(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+pub fn account_get_password(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    // * Mock alignment (C4-open): when the engine is the spike mock
+    // * (engine_info.kind == "mock"), return the no-password shape the JS
+    // * browser mock uses (tauriBridge.ts account.getPassword): pFlags
+    // * carries NO has_password (layer.d.ts:5513 AccountPassword:
+    // * has_password is an optional pFlag), new_algo/new_secure_algo are
+    // * the Unknown algos and secure_random is 32 zero bytes. Web K reads
+    // * pFlags.has_password to decide whether to enter its SRP 2FA card
+    // * (PasswordManager), so in spike mode it skips the card entirely.
+    // * The real-shape path below is kept for a non-mock engine (the
+    // * future TDLib engine, whose kind is not "mock"): it returns the
+    // * full SRP parameter set Web K's computeSRP validates, documented
+    // * above. If engine_info itself fails, fall through to the real
+    // * shape rather than pretending there is no password.
+    let is_mock = engine
+        .engine_info()
+        .map(|info| info.kind == "mock")
+        .unwrap_or(false);
+    if is_mock {
+        return Ok(json!({
+            "_": "account.password",
+            "pFlags": {},
+            "new_algo": {"_": "passwordKdfAlgoUnknown"},
+            "new_secure_algo": {"_": "securePasswordKdfAlgoUnknown"},
+            "secure_random": vec![0u8; 32],
+        }));
+    }
     let algo = password_algo();
     let mut srp_b = vec![0u8; 256];
     srp_b[255] = 2;
@@ -636,5 +663,278 @@ pub fn account_get_content_settings(
     Ok(json!({
         "_": "account.contentSettings",
         "pFlags": {},
+    }))
+}
+
+/// help.getConfig: no params. Result is TL config (webk/src/layer.d.ts:4463):
+/// every required field is present (date, expires, test_mode, this_dc,
+/// dc_options, dc_txt_domain_name, sizes/timeouts/limits, me_url_prefix,
+/// caption/message_length_max, webfile_dc_id) plus the pFlags object.
+/// Web K awaits getConfig in chat-open-adjacent paths (input length
+/// checks, send/forward/delete guards reading message_length_max,
+/// forwarded_count_max, edit_time_limit), so METHOD_UNSUPPORTED here
+/// breaks sends even where it does not block the open itself. Values are
+/// the standard Telegram defaults for the single-DC connector (this_dc 2,
+/// matching the fake networker's DEFAULT_DC_ID).
+pub fn help_get_config(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    let now = now_sec();
+    Ok(json!({
+        "_": "config",
+        "pFlags": {},
+        "date": now,
+        "expires": now + 86400,
+        "test_mode": false,
+        "this_dc": 2,
+        "dc_options": [{
+            "_": "dcOption",
+            "pFlags": {},
+            "id": 2,
+            "ip_address": "127.0.0.1",
+            "port": 443,
+        }],
+        "dc_txt_domain_name": "",
+        "chat_size_max": 100,
+        "megagroup_size_max": 200000,
+        "forwarded_count_max": 100,
+        "online_update_period_ms": 30000,
+        "offline_blur_timeout_ms": 5000,
+        "offline_idle_timeout_ms": 30000,
+        "online_cloud_timeout_ms": 600000,
+        "notify_cloud_delay_ms": 1000,
+        "notify_default_delay_ms": 1000,
+        "push_chat_period_ms": 1000,
+        "push_chat_limit": 5,
+        "edit_time_limit": 172800,
+        "revoke_time_limit": 2147483647,
+        "revoke_pm_time_limit": 2147483647,
+        "rating_e_decay": 2419200,
+        "stickers_recent_limit": 200,
+        "channels_read_media_period": 30,
+        "call_receive_timeout_ms": 20000,
+        "call_ring_timeout_ms": 90000,
+        "call_connect_timeout_ms": 30000,
+        "call_packet_timeout_ms": 10000,
+        "me_url_prefix": "https://t.me/",
+        "caption_length_max": 1024,
+        "message_length_max": 4096,
+        "webfile_dc_id": 2,
+        "suggested_lang_code": "en",
+        "lang_pack_version": 1,
+        "base_lang_pack_version": 1,
+        "reactions_default": {"_": "reactionEmoji", "emoticon": "👍"},
+    }))
+}
+
+/// help.getAppConfig: params {hash}. Result is TL help.appConfig
+/// (webk/src/layer.d.ts:13091: hash + config JSONValue). TRACED BLOCKER
+/// (C4-open): ChatInput.finishPeerChange awaits
+/// apiManagerProxy.getAppConfig() inside its Promise.all
+/// (webk/src/components/chat/input.ts:3348); that feeds
+/// Chat.prepareFinishPeerChange's namedPromises (chat.ts:1553), awaited
+/// by ChatBubbles.setPeer before the chat is mounted and the tab
+/// switched. A METHOD_UNSUPPORTED rejection there therefore blocks the
+/// dialog click from ever switching the right pane. The inner config is
+/// Web K's MTAppConfig (webk/src/appConfig.d.ts): its only required
+/// (non-optional) numeric fields are the five chatlist limits;
+/// premium_purchase_blocked must be present-and-false shape (read as
+/// !!appConfig.premium_purchase_blocked). Hash is pinned at 1 and the
+/// full config is always returned (never appConfigNotModified), which
+/// invokeApiHashable/processResult handle directly.
+pub fn help_get_app_config(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    Ok(json!({
+        "_": "help.appConfig",
+        "hash": 1,
+        "config": {
+            "hash": 1,
+            "premium_purchase_blocked": false,
+            "chatlists_joined_limit_default": 5,
+            "chatlists_joined_limit_premium": 5,
+            "chatlist_invites_limit_default": 100,
+            "chatlist_invites_limit_premium": 500,
+            "chatlist_update_period": 300,
+        },
+    }))
+}
+
+/// messages.getAvailableReactions: params {hash}. Result is TL
+/// messages.availableReactions (webk/src/layer.d.ts:11977: hash +
+/// reactions). An AvailableReaction needs seven Document fields
+/// (static_icon, appear/select/activate/effect/around animations,
+/// center_icon); the mock has no documents to lend, so the list is
+/// honestly empty (hash pinned 1, always the full form -- never
+/// availableReactionsNotModified, whose processResult assumes
+/// .reactions). Web K's getAvailableReactions iterates the list and
+/// mirrors it; empty is a valid, renderable state.
+pub fn messages_get_available_reactions(
+    _engine: &dyn Engine,
+    _params: &Value,
+) -> Result<Value, RpcError> {
+    Ok(json!({
+        "_": "messages.availableReactions",
+        "hash": 1,
+        "reactions": [],
+    }))
+}
+
+/// Fixed connector reaction set shared by getTopReactions /
+/// getRecentReactions: Reaction.reactionEmoji needs only emoticon
+/// (webk/src/layer.d.ts:12608).
+const CONNECTOR_REACTION_EMOJIS: &[&str] = &["👍", "❤️", "🔥", "🎉", "👏", "😍", "🤔", "😮"];
+
+fn messages_reactions_list(params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let limit = opt_i64(params, &["limit"]).unwrap_or(75).clamp(0, 75) as usize;
+    let reactions: Vec<Value> = CONNECTOR_REACTION_EMOJIS
+        .iter()
+        .take(limit)
+        .map(|emoticon| json!({"_": "reactionEmoji", "emoticon": emoticon}))
+        .collect();
+    Ok(json!({
+        "_": "messages.reactions",
+        "hash": 1,
+        "reactions": reactions,
+    }))
+}
+
+/// messages.getTopReactions: params {limit, hash}. Result is TL
+/// messages.reactions (webk/src/layer.d.ts:12653: hash + reactions),
+/// always the full form (see messages_get_available_reactions).
+/// appReactionsManager.getReactions('top') reads .reactions via
+/// invokeApiHashable; a NotModified answer is only safe with a cached
+/// result, so the full list is always returned.
+pub fn messages_get_top_reactions(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let _ = engine;
+    messages_reactions_list(params)
+}
+
+/// messages.getRecentReactions: same TL shape as getTopReactions
+/// (messages.reactions); the recent/top distinction is picker UX the
+/// mock does not model, so both return the fixed connector set.
+pub fn messages_get_recent_reactions(
+    engine: &dyn Engine,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let _ = engine;
+    messages_reactions_list(params)
+}
+
+/// users.getFullUser: params {id: InputUser}. Result is TL
+/// users.userFull (webk/src/layer.d.ts:11855: full_user, chats, users).
+/// Resolved through the same user_object_for_input_user as
+/// users.getUsers; an unknown id (userEmpty there) is an honest
+/// USER_ID_INVALID here instead of a fabricated full user.
+pub fn users_get_full_user(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let id = params
+        .get("id")
+        .ok_or_else(|| RpcError::bad_request_detail("USER_ID_INVALID", "missing id"))?;
+    let user = user_object_for_input_user(engine, id, now_sec())?;
+    if user.get("_").and_then(Value::as_str) == Some("userEmpty") {
+        return Err(RpcError::bad_request_detail(
+            "USER_ID_INVALID",
+            "unknown user id",
+        ));
+    }
+    Ok(json!({
+        "_": "users.userFull",
+        "full_user": user_full_object(&user),
+        "chats": [],
+        "users": [user],
+    }))
+}
+
+/// channels.getFullChannel: params {channel: InputChannel}. Result is
+/// TL messages.chatFull (webk/src/layer.d.ts:2777: full_chat, chats,
+/// users) with a channelFull full_chat. Basic-group dialogs are
+/// rejected with CHANNEL_INVALID (Web K asks messages.getFullChat for
+/// those instead, appProfileManager.getChatFull).
+pub fn channels_get_full_channel(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let channel = params
+        .get("channel")
+        .ok_or_else(|| RpcError::bad_request_detail("CHANNEL_INVALID", "missing channel"))?;
+    let dialog = resolve_peer(engine, channel)?;
+    if dialog.kind != "channel" {
+        return Err(RpcError::bad_request_detail(
+            "CHANNEL_INVALID",
+            "dialog is not a channel",
+        ));
+    }
+    let top = top_message(engine, &dialog.chat_id);
+    let now = now_sec();
+    let mut users: Vec<Value> = Vec::new();
+    let mut chats: Vec<Value> = Vec::new();
+    if let Some(chat) = chat_object_for_dialog(&dialog) {
+        chats.push(chat);
+    }
+    users.push(self_user_object(engine, now));
+    Ok(json!({
+        "_": "messages.chatFull",
+        "full_chat": channel_full_object(&dialog, top.as_ref().map(|m| m.id.as_str())),
+        "chats": chats,
+        "users": users,
+    }))
+}
+
+/// messages.getFullChat: params {chat_id}. Result is TL
+/// messages.chatFull with a chatFull full_chat (basic groups;
+/// appProfileManager.getChatFull asks this for non-channel chats).
+/// Non-group dialogs are rejected with CHAT_ID_INVALID.
+pub fn messages_get_full_chat(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let chat_id = params
+        .get("chat_id")
+        .and_then(parse_i64_value)
+        .ok_or_else(|| RpcError::bad_request_detail("CHAT_ID_INVALID", "missing chat_id"))?;
+    let peer = json!({"_": "peerChat", "chat_id": chat_id});
+    let dialog = resolve_peer(engine, &peer)?;
+    if dialog.kind != "group" {
+        return Err(RpcError::bad_request_detail(
+            "CHAT_ID_INVALID",
+            "dialog is not a basic group",
+        ));
+    }
+    let now = now_sec();
+    let mut chats: Vec<Value> = Vec::new();
+    if let Some(chat) = chat_object_for_dialog(&dialog) {
+        chats.push(chat);
+    }
+    Ok(json!({
+        "_": "messages.chatFull",
+        "full_chat": chat_full_object(&dialog),
+        "chats": chats,
+        "users": [self_user_object(engine, now)],
+    }))
+}
+
+/// messages.getPeerSettings: params {peer}. Result is TL
+/// messages.peerSettings (webk/src/layer.d.ts:11865: settings, chats,
+/// users). Settings are the empty peerSettings object; chats/users
+/// carry the resolved peer's TL objects (appProfileManager.
+/// getPeerSettings saves both arrays). Traced in the open path:
+/// ChatBubbles.setPeer asks acknowledged getPeerSettings for the
+/// sender-settings bar (bubbles.ts peerSettingsPromise); only the
+/// synchronous-cached answer is awaited there, but the full result
+/// must still resolve validly for the bar to render on later opens.
+pub fn messages_get_peer_settings(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let peer = params
+        .get("peer")
+        .ok_or_else(|| RpcError::bad_request_detail("PEER_ID_INVALID", "missing peer"))?;
+    let dialog = resolve_peer(engine, peer)?;
+    let now = now_sec();
+    let mut users: Vec<Value> = Vec::new();
+    let mut chats: Vec<Value> = Vec::new();
+    if dialog.kind == "user" {
+        users.push(user_object_for_dialog(&dialog, now));
+    } else if let Some(chat) = chat_object_for_dialog(&dialog) {
+        chats.push(chat);
+    }
+    users.push(self_user_object(engine, now));
+    Ok(json!({
+        "_": "messages.peerSettings",
+        "settings": peer_settings_object(),
+        "chats": chats,
+        "users": users,
     }))
 }

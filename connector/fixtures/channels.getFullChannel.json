@@ -1,0 +1,18 @@
+{
+  "method": "channels.getFullChannel",
+  "setup": "ready",
+  "request": {
+    "channel": {
+      "_": "inputChannel",
+      "channel_id": 1271737492,
+      "access_hash": 0
+    }
+  },
+  "expect_tag": "messages.chatFull",
+  "expect_keys": [
+    "_",
+    "full_chat",
+    "chats",
+    "users"
+  ]
+}

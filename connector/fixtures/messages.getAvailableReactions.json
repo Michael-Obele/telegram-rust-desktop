@@ -1,0 +1,13 @@
+{
+  "method": "messages.getAvailableReactions",
+  "setup": "ready",
+  "request": {
+    "hash": 0
+  },
+  "expect_tag": "messages.availableReactions",
+  "expect_keys": [
+    "_",
+    "hash",
+    "reactions"
+  ]
+}

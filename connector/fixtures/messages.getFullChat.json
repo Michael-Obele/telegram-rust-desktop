@@ -1,0 +1,14 @@
+{
+  "method": "messages.getFullChat",
+  "setup": "ready",
+  "request": {
+    "chat_id": 1452889805
+  },
+  "expect_tag": "messages.chatFull",
+  "expect_keys": [
+    "_",
+    "full_chat",
+    "chats",
+    "users"
+  ]
+}

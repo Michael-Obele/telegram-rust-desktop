@@ -639,3 +639,90 @@ pub fn user_object_for_input_user(
     }
     Ok(json!({"_": "userEmpty", "id": numeric_id}))
 }
+
+/// TL {_: peerSettings} (webk/src/layer.d.ts:2391): pFlags present and
+/// empty = no report/block/autoarchive flags. Required by
+/// messages.getPeerSettings (res MessagesPeerSettings) and embedded in
+/// userFull.settings.
+pub fn peer_settings_object() -> Value {
+    json!({"_": "peerSettings", "pFlags": {}})
+}
+
+/// TL {_: peerNotifySettings} with mute_until 0 (unmuted). Used where no
+/// dialog summary is at hand (full-user/full-chat builders).
+pub fn default_notify_settings_object() -> Value {
+    json!({
+        "_": "peerNotifySettings",
+        "show_previews": true,
+        "silent": false,
+        "mute_until": 0,
+    })
+}
+
+/// TL {_: userFull} (webk/src/layer.d.ts:2509) wrapping the given TL user
+/// object: required fields are settings, notify_settings and
+/// common_chats_count. The engine stores no profile extras (about,
+/// pinned, ttl...), so they stay absent (all optional in the layer).
+pub fn user_full_object(user: &Value) -> Value {
+    let id = user.get("id").cloned().unwrap_or(Value::from(0));
+    json!({
+        "_": "userFull",
+        "pFlags": {},
+        "id": id,
+        "settings": peer_settings_object(),
+        "notify_settings": default_notify_settings_object(),
+        "common_chats_count": 0,
+    })
+}
+
+/// TL {_: channelFull} (webk/src/layer.d.ts:876) for a channel dialog:
+/// required read_inbox/outbox_max_id, unread_count, chat_photo,
+/// notify_settings, bot_info and pts. Participant counters are absent
+/// (optional) except participants_count, pinned to 0: the engine stores
+/// no member count (same placeholder as chat_object_for_dialog).
+pub fn channel_full_object(dialog: &DialogSummary, top_engine_message_id: Option<&str>) -> Value {
+    let top_id = top_engine_message_id
+        .map(|id| tl_message_id_str(&dialog.chat_id, id))
+        .unwrap_or(0);
+    json!({
+        "_": "channelFull",
+        "pFlags": {},
+        "id": channel_id_for_chat(&dialog.chat_id),
+        "about": "",
+        "participants_count": 0,
+        "read_inbox_max_id": if dialog.last_read { top_id } else { 0 },
+        "read_outbox_max_id": if dialog.last_from_me { top_id } else { 0 },
+        "unread_count": dialog.unread,
+        "chat_photo": {"_": "photoEmpty", "id": 0},
+        "notify_settings": notify_settings_for_dialog(dialog),
+        "bot_info": [],
+        "pts": 1,
+    })
+}
+
+/// TL {_: chatFull} (webk/src/layer.d.ts:853) for a basic-group dialog:
+/// required id, about, participants and notify_settings. Participants
+/// use chatParticipantsForbidden with the self participant
+/// (chatParticipant requires user_id/inviter_id/date, layer.d.ts:960):
+/// the engine has no member registry for basic groups in the mock.
+pub fn chat_full_object(dialog: &DialogSummary) -> Value {
+    let self_id = self_user_id();
+    let date_sec = (dialog.last_at / 1000).max(0);
+    json!({
+        "_": "chatFull",
+        "pFlags": {},
+        "id": basic_chat_id_for_chat(&dialog.chat_id),
+        "about": "",
+        "participants": {
+            "_": "chatParticipantsForbidden",
+            "chat_id": basic_chat_id_for_chat(&dialog.chat_id),
+            "self_participant": {
+                "_": "chatParticipant",
+                "user_id": self_id,
+                "inviter_id": self_id,
+                "date": date_sec,
+            },
+        },
+        "notify_settings": notify_settings_for_dialog(dialog),
+    })
+}

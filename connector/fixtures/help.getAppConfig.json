@@ -1,0 +1,13 @@
+{
+  "method": "help.getAppConfig",
+  "setup": "ready",
+  "request": {
+    "hash": 0
+  },
+  "expect_tag": "help.appConfig",
+  "expect_keys": [
+    "_",
+    "hash",
+    "config"
+  ]
+}

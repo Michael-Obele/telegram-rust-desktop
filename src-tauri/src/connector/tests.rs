@@ -94,7 +94,7 @@ fn load_fixture(method: &str) -> Fixture {
 fn fixtures_cover_registry_and_dispatch_shapes() {
     let _guard = send_lock().lock().expect("send lock");
     let methods = registered_methods();
-    assert_eq!(methods.len(), 11, "registry size (batch 1: 8, C4: +3)");
+    assert_eq!(methods.len(), 20, "registry size (batch 1: 8, C4: +3, C4-open: +9)");
     // No missing or stray fixture files.
     let mut stems: HashSet<String> = HashSet::new();
     for entry in std::fs::read_dir(fixture_dir()).expect("fixture dir") {
@@ -265,12 +265,42 @@ fn send_message_envelope_shape_and_seq() {
 }
 
 #[test]
-fn get_password_shape_has_valid_srp_params() {
+fn get_password_mock_shape_has_no_password() {
+    // MockEngine reports engine_info.kind == "mock", so the handler must
+    // return the JS-mock no-password shape: pFlags WITHOUT has_password
+    // (layer.d.ts AccountPassword: has_password is an optional pFlag),
+    // Unknown algos, 32 zero secure_random bytes. Web K skips its 2FA
+    // SRP card on exactly this shape in spike mode.
     let engine = engine_for_setup("wait_password");
+    assert_eq!(engine.engine_info().expect("info").kind, "mock");
     let value = dispatch(&engine, "account.getPassword", json!({})).expect("getPassword");
     assert_eq!(value["_"], "account.password");
-    assert_eq!(value["pFlags"]["has_password"], true);
-    let algo = &value["current_algo"];
+    assert!(
+        value["pFlags"].get("has_password").is_none(),
+        "mock shape must omit has_password: {value}"
+    );
+    assert_eq!(value["new_algo"], json!({"_": "passwordKdfAlgoUnknown"}));
+    assert_eq!(
+        value["new_secure_algo"],
+        json!({"_": "securePasswordKdfAlgoUnknown"})
+    );
+    assert_eq!(
+        value["secure_random"],
+        Value::Array(vec![Value::from(0); 32]),
+        "mock secure_random is 32 zero bytes (JS mock Uint8Array(32))"
+    );
+    assert!(value.get("current_algo").is_none());
+    assert!(value.get("srp_B").is_none());
+}
+
+#[test]
+fn password_algo_real_path_params_pass_srp_shape_checks() {
+    // The non-mock (real/TDLib) branch of account_get_password keeps the
+    // full SRP parameter set: known DH prime (256 bytes), g=3, 32-byte
+    // salts -- the checks webk srp.ts computeSRP performs on shape.
+    // Exercised directly on the builder since MockEngine always takes
+    // the mock branch above.
+    let algo = crate::connector::handlers::password_algo();
     assert_eq!(
         algo["_"],
         "passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow"
@@ -279,22 +309,6 @@ fn get_password_shape_has_valid_srp_params() {
     assert_eq!(algo["p"].as_array().expect("p bytes").len(), 256);
     assert_eq!(algo["salt1"].as_array().expect("salt1").len(), 32);
     assert_eq!(algo["salt2"].as_array().expect("salt2").len(), 32);
-    assert_eq!(value["srp_B"].as_array().expect("srp_B").len(), 256);
-    assert_eq!(value["new_algo"], *algo);
-    assert!(
-        value["new_secure_algo"]["salt"]
-            .as_array()
-            .expect("secure salt")
-            .len()
-            == 32
-    );
-    assert_eq!(
-        value["secure_random"]
-            .as_array()
-            .expect("secure_random")
-            .len(),
-        32
-    );
 }
 
 #[test]
@@ -467,4 +481,181 @@ fn notify_settings_shape_matches_peer_notify_settings_tl() {
     muted.muted = true;
     let muted_settings = notify_settings_for_dialog(&muted);
     assert_eq!(muted_settings["mute_until"], 2147483647);
+}
+
+#[test]
+fn help_get_config_shape() {
+    // webk/src/layer.d.ts:4463 Config.config required fields.
+    let engine = engine_for_setup("ready");
+    let value = dispatch(&engine, "help.getConfig", json!({})).expect("getConfig");
+    assert_eq!(value["_"], "config");
+    assert_eq!(value["pFlags"], json!({}));
+    assert_eq!(value["test_mode"], false);
+    assert_eq!(value["this_dc"], 2);
+    assert_eq!(value["webfile_dc_id"], 2);
+    assert_eq!(value["message_length_max"], 4096);
+    assert_eq!(value["caption_length_max"], 1024);
+    assert!(value["dc_options"].as_array().expect("dc_options").len() == 1);
+    assert_eq!(value["dc_options"][0]["_"], "dcOption");
+    assert!(value["date"].as_i64().expect("date") > 0);
+    assert!(value["expires"].as_i64().expect("expires") > value["date"].as_i64().expect("date"));
+    assert_eq!(value["reactions_default"]["_"], "reactionEmoji");
+    for key in [
+        "dc_txt_domain_name", "chat_size_max", "megagroup_size_max",
+        "forwarded_count_max", "edit_time_limit", "revoke_time_limit",
+        "revoke_pm_time_limit", "me_url_prefix", "suggested_lang_code",
+    ] {
+        assert!(value.get(key).is_some(), "config missing key {key}");
+    }
+}
+
+#[test]
+fn help_get_app_config_shape() {
+    // Traced dialog-open blocker: input.finishPeerChange awaits
+    // apiManagerProxy.getAppConfig() in its Promise.all.
+    let engine = engine_for_setup("ready");
+    let value =
+        dispatch(&engine, "help.getAppConfig", json!({"hash": 0})).expect("getAppConfig");
+    assert_eq!(value["_"], "help.appConfig");
+    assert_eq!(value["hash"], 1);
+    assert_eq!(value["config"]["hash"], 1);
+    assert_eq!(value["config"]["premium_purchase_blocked"], false);
+    for key in [
+        "chatlists_joined_limit_default",
+        "chatlists_joined_limit_premium",
+        "chatlist_invites_limit_default",
+        "chatlist_invites_limit_premium",
+        "chatlist_update_period",
+    ] {
+        assert!(
+            value["config"].get(key).is_some(),
+            "appConfig missing required key {key}"
+        );
+    }
+}
+
+#[test]
+fn reactions_shapes() {
+    let engine = engine_for_setup("ready");
+    let available = dispatch(&engine, "messages.getAvailableReactions", json!({"hash": 0}))
+        .expect("getAvailableReactions");
+    assert_eq!(available["_"], "messages.availableReactions");
+    assert_eq!(available["hash"], 1);
+    assert_eq!(available["reactions"], json!([]));
+
+    for method in ["messages.getTopReactions", "messages.getRecentReactions"] {
+        let value = dispatch(&engine, method, json!({"limit": 3, "hash": 0}))
+            .unwrap_or_else(|err| panic!("{method}: {err}"));
+        assert_eq!(value["_"], "messages.reactions", "{method} tag");
+        assert_eq!(value["hash"], 1, "{method} hash");
+        let reactions = value["reactions"].as_array().expect("reactions");
+        assert_eq!(reactions.len(), 3, "{method} respects limit");
+        assert_eq!(reactions[0]["_"], "reactionEmoji");
+        assert!(reactions[0]["emoticon"].as_str().expect("emoticon").len() > 0);
+    }
+}
+
+#[test]
+fn get_full_user_shapes() {
+    let engine = engine_for_setup("ready");
+    let alice = dispatch(
+        &engine,
+        "users.getFullUser",
+        json!({"id": {"_": "inputUser", "user_id": user_id_for_chat("c-alice"), "access_hash": 0}}),
+    )
+    .expect("getFullUser alice");
+    assert_eq!(alice["_"], "users.userFull");
+    assert_eq!(alice["full_user"]["_"], "userFull");
+    assert_eq!(alice["full_user"]["id"], user_id_for_chat("c-alice"));
+    assert_eq!(alice["full_user"]["settings"]["_"], "peerSettings");
+    assert_eq!(
+        alice["full_user"]["notify_settings"]["_"],
+        "peerNotifySettings"
+    );
+    assert_eq!(alice["full_user"]["common_chats_count"], 0);
+    assert_eq!(alice["users"][0]["_"], "user");
+    assert_eq!(alice["chats"], json!([]));
+
+    let self_full = dispatch(
+        &engine,
+        "users.getFullUser",
+        json!({"id": {"_": "inputUserSelf"}}),
+    )
+    .expect("getFullUser self");
+    assert_eq!(self_full["full_user"]["id"], self_user_id());
+    assert_eq!(self_full["users"][0]["pFlags"]["self"], true);
+
+    let unknown = dispatch(
+        &engine,
+        "users.getFullUser",
+        json!({"id": {"_": "inputUser", "user_id": 4242424242i64, "access_hash": 0}}),
+    )
+    .expect_err("unknown user must fail");
+    assert_eq!(unknown.error_type(), "USER_ID_INVALID");
+}
+
+#[test]
+fn get_full_channel_and_full_chat_shapes() {
+    let engine = engine_for_setup("ready");
+    let news = dispatch(
+        &engine,
+        "channels.getFullChannel",
+        json!({"channel": {"_": "inputChannel", "channel_id": channel_id_for_chat("c-news"), "access_hash": 0}}),
+    )
+    .expect("getFullChannel news");
+    assert_eq!(news["_"], "messages.chatFull");
+    let full = &news["full_chat"];
+    assert_eq!(full["_"], "channelFull");
+    assert_eq!(full["id"], channel_id_for_chat("c-news"));
+    assert_eq!(full["chat_photo"]["_"], "photoEmpty");
+    assert_eq!(full["notify_settings"]["_"], "peerNotifySettings");
+    assert!(full["bot_info"].as_array().expect("bot_info").is_empty());
+    assert!(full.get("pts").is_some());
+    assert_eq!(news["chats"][0]["_"], "channel");
+
+    let team = dispatch(
+        &engine,
+        "messages.getFullChat",
+        json!({"chat_id": basic_chat_id_for_chat("c-team")}),
+    )
+    .expect("getFullChat team");
+    assert_eq!(team["_"], "messages.chatFull");
+    let full = &team["full_chat"];
+    assert_eq!(full["_"], "chatFull");
+    assert_eq!(full["id"], basic_chat_id_for_chat("c-team"));
+    assert_eq!(full["participants"]["_"], "chatParticipantsForbidden");
+    assert_eq!(
+        full["participants"]["self_participant"]["_"],
+        "chatParticipant"
+    );
+    assert_eq!(team["chats"][0]["_"], "chat");
+
+    // Wrong-kind peers are honest errors, not fabricated full objects:
+    // a user dialog resolved where a channel was asked for.
+    let wrong = dispatch(
+        &engine,
+        "channels.getFullChannel",
+        json!({"channel": {"_": "inputPeerUser", "user_id": user_id_for_chat("c-alice"), "access_hash": 0}}),
+    )
+    .expect_err("user dialog is not a channel");
+    assert_eq!(wrong.error_type(), "CHANNEL_INVALID");
+}
+
+#[test]
+fn get_peer_settings_shape() {
+    let engine = engine_for_setup("ready");
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let value = dispatch(
+        &engine,
+        "messages.getPeerSettings",
+        json!({"peer": input_peer_for_dialog(&alice)}),
+    )
+    .expect("getPeerSettings");
+    assert_eq!(value["_"], "messages.peerSettings");
+    assert_eq!(value["settings"], json!({"_": "peerSettings", "pFlags": {}}));
+    assert_eq!(value["users"][0]["_"], "user");
+    assert_eq!(value["chats"], json!([]));
 }

@@ -10,6 +10,11 @@
 //! messages.getDialogs, messages.getHistory, messages.sendMessage,
 //! users.getUsers, messages.readHistory. C4 adds 3 (11 total):
 //! updates.getState, contacts.getContacts, account.getContentSettings.
+//! C4-open adds 9 (20 total): help.getConfig, help.getAppConfig,
+//! messages.getAvailableReactions, messages.getTopReactions,
+//! messages.getRecentReactions, users.getFullUser,
+//! channels.getFullChannel, messages.getFullChat,
+//! messages.getPeerSettings (the dialog-open awaited set).
 //!
 //! Error shape (picked, see RpcError): a rejected tl_invoke serialises as
 //! {error_code, error_message, code, type, message}. error_code/error_message
@@ -137,6 +142,24 @@ pub static REGISTRY: &[(&str, Handler)] = &[
         "account.getContentSettings",
         handlers::account_get_content_settings,
     ),
+    // C4-open (dialog-open blocker trace): methods Web K awaits while
+    // opening a chat (Chat.prepareFinishPeerChange -> input/topbar
+    // finishPeerChange) or in the reactions/send paths around it.
+    ("help.getConfig", handlers::help_get_config),
+    ("help.getAppConfig", handlers::help_get_app_config),
+    (
+        "messages.getAvailableReactions",
+        handlers::messages_get_available_reactions,
+    ),
+    ("messages.getTopReactions", handlers::messages_get_top_reactions),
+    (
+        "messages.getRecentReactions",
+        handlers::messages_get_recent_reactions,
+    ),
+    ("users.getFullUser", handlers::users_get_full_user),
+    ("channels.getFullChannel", handlers::channels_get_full_channel),
+    ("messages.getFullChat", handlers::messages_get_full_chat),
+    ("messages.getPeerSettings", handlers::messages_get_peer_settings),
 ];
 
 /// Method names in REGISTRY order (used by tests to require a fixture each).

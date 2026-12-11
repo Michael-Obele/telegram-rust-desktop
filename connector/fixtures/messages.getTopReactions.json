@@ -1,0 +1,14 @@
+{
+  "method": "messages.getTopReactions",
+  "setup": "ready",
+  "request": {
+    "limit": 75,
+    "hash": 0
+  },
+  "expect_tag": "messages.reactions",
+  "expect_keys": [
+    "_",
+    "hash",
+    "reactions"
+  ]
+}

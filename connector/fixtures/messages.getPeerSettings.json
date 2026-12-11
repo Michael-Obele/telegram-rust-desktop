@@ -1,0 +1,18 @@
+{
+  "method": "messages.getPeerSettings",
+  "setup": "ready",
+  "request": {
+    "peer": {
+      "_": "inputPeerUser",
+      "user_id": 1160034779,
+      "access_hash": 1480152269
+    }
+  },
+  "expect_tag": "messages.peerSettings",
+  "expect_keys": [
+    "_",
+    "settings",
+    "chats",
+    "users"
+  ]
+}

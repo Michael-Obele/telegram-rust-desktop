@@ -1,0 +1,18 @@
+{
+  "method": "users.getFullUser",
+  "setup": "ready",
+  "request": {
+    "id": {
+      "_": "inputUser",
+      "user_id": 1160034779,
+      "access_hash": 1480152269
+    }
+  },
+  "expect_tag": "users.userFull",
+  "expect_keys": [
+    "_",
+    "full_user",
+    "chats",
+    "users"
+  ]
+}
