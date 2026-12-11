@@ -274,6 +274,28 @@ pub(crate) fn password_algo() -> Value {
 /// placeholder: the shape must survive untouched computeSRP. srp_B is
 /// NOT g^b mod p for any password the engine knows; completion goes
 /// through auth.checkPassword, which accepts any proof engine-side.
+
+/// auth.exportLoginToken: mock QR token for the Web K QR card.
+/// Token rotates with the connector pts counter; expires in 300s.
+/// Real QR login arrives with TDLib (waitOtherDeviceConfirmation link).
+pub fn auth_export_login_token(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    let mut x: u64 = super::current_pts()
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0x1234_5678_9ABC_DEF0);
+    let mut token: Vec<u8> = Vec::with_capacity(32);
+    for _ in 0..32 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        token.push((x >> 56) as u8);
+    }
+    Ok(serde_json::json!({
+        "_": "auth.loginToken",
+        "token": token,
+        "expires": now_sec() + 300,
+    }))
+}
+
 pub fn account_get_password(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
     let algo = password_algo();
     let mut srp_b = vec![0u8; 256];

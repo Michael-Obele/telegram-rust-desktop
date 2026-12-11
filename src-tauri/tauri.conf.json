@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "cd webk && VITE_CONNECTOR=tauri ./node_modules/.bin/vite build",
+    "beforeBuildCommand": "cd webk && VITE_CONNECTOR=tauri ./node_modules/.bin/vite build && bun ../scripts/strip-webk-gate.mjs",
     "frontendDist": "../webk/dist"
   },
   "app": {

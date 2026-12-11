@@ -1,0 +1,13 @@
+{
+  "method": "auth.exportLoginToken",
+  "setup": "wait_phone",
+  "request": {
+    "except_ids": []
+  },
+  "expect_tag": "auth.loginToken",
+  "expect_keys": [
+    "_",
+    "token",
+    "expires"
+  ]
+}

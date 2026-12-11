@@ -1,7 +1,7 @@
 From 2e8522f75e0a9159d85e2be57d5593da59a5241d Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 02:43:19 +0100
-Subject: [PATCH 1/5] connector: fake networker + tauri bridge + 2 touchpoints
+Subject: [PATCH 1/6] connector: fake networker + tauri bridge + 2 touchpoints
  (C3)
 
 ---
@@ -708,7 +708,7 @@ index 00000000..5a138167
 From 0b1a7e108cfe126ca6d073f29c3cb55ddebc596d Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 02:53:01 +0100
-Subject: [PATCH 2/5] connector: mock notify_settings +
+Subject: [PATCH 2/6] connector: mock notify_settings +
  getState/contacts/contentSettings stubs (C4)
 
 ---
@@ -811,7 +811,7 @@ index 402ba4a5..bed009d2 100644
 From b4a242a5351680d2eb5dec02cee0b3c8f68989f8 Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 03:10:00 +0100
-Subject: [PATCH 3/5] connector: open-chat method batch + connection state (C4)
+Subject: [PATCH 3/6] connector: open-chat method batch + connection state (C4)
 
 ---
  src/lib/appManagers/apiManager.ts    |   2 +-
@@ -1190,7 +1190,7 @@ index 5a138167..4838e39e 100644
 From dc8e368eeba183d922d5122c6a51f9ab25200a60 Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 03:29:54 +0100
-Subject: [PATCH 4/5] connector: forge fixes - pts/seq split, difference,
+Subject: [PATCH 4/6] connector: forge fixes - pts/seq split, difference,
  checkPassword, QR seed (C7 fix)
 
 ---
@@ -1647,7 +1647,7 @@ index 4838e39e..9530650a 100644
 From bbb449b65a37295aae726b63202fa9ef75552ac5 Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 03:34:25 +0100
-Subject: [PATCH 5/5] connector: clamp channelDifference pts >= 0 (forge delta)
+Subject: [PATCH 5/6] connector: clamp channelDifference pts >= 0 (forge delta)
 
 ---
  src/lib/connectors/tauriBridge.ts | 2 +-
@@ -1666,6 +1666,32 @@ index da4fb73d..e0765a6a 100644
          new_messages: [],
          other_updates: [],
          chats: [],
+-- 
+2.43.0
+
+
+From 4bedce8fd1b5979fdee50e96c29996fee88930ce Mon Sep 17 00:00:00 2001
+From: telegram-rust-desktop <dev@local>
+Date: Fri, 11 Dec 2026 10:01:05 +0100
+Subject: [PATCH 6/6] connector: mock exportLoginToken for QR card
+
+---
+ src/lib/connectors/tauriBridge.ts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/lib/connectors/tauriBridge.ts b/src/lib/connectors/tauriBridge.ts
+index e0765a6a..e99b2e23 100644
+--- a/src/lib/connectors/tauriBridge.ts
++++ b/src/lib/connectors/tauriBridge.ts
+@@ -408,6 +408,8 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+   }
+ 
+   switch(method) {
++    case 'auth.exportLoginToken':
++      return {_: 'auth.loginToken', token: Array.from({length: 32}, (_, i) => (i * 37 + 11) % 256), expires: Math.floor(Date.now() / 1000) + 300};
+     case 'auth.sendCode':
+       return {
+         _: 'auth.sentCode',
 -- 
 2.43.0
 

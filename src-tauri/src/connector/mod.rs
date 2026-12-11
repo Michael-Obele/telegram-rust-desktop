@@ -148,6 +148,7 @@ pub static REGISTRY: &[(&str, Handler)] = &[
     ("auth.sendCode", handlers::auth_send_code),
     ("auth.signIn", handlers::auth_sign_in),
     ("auth.checkPassword", handlers::auth_check_password),
+    ("auth.exportLoginToken", handlers::auth_export_login_token),
     ("account.getPassword", handlers::account_get_password),
     ("messages.getDialogs", handlers::messages_get_dialogs),
     ("messages.getHistory", handlers::messages_get_history),

@@ -12,7 +12,7 @@ echo "==> [1/3] cargo test connector::"
 (cd src-tauri && cargo test connector::)
 
 echo "==> [2/3] vite build (VITE_CONNECTOR=tauri)"
-(cd webk && VITE_CONNECTOR=tauri pnpm exec vite build)
+(cd webk && VITE_CONNECTOR=tauri pnpm exec vite build && bun ../scripts/strip-webk-gate.mjs)
 
 echo "==> [3/3] browser smoke (bun scripts/webk-smoke.mjs)"
 bun scripts/webk-smoke.mjs

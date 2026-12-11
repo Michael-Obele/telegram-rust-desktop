@@ -106,8 +106,8 @@ fn fixtures_cover_registry_and_dispatch_shapes() {
     let methods = registered_methods();
     assert_eq!(
         methods.len(),
-        24,
-        "registry size (batch 1: 8, C4: +3, C4-open: +9, forge fix: +4)"
+        25,
+        "registry size (batch 1: 8, C4: +3, C4-open: +9, forge fix: +4, QR mock: +1)"
     );
     // No missing or stray fixture files.
     let mut stems: HashSet<String> = HashSet::new();
