@@ -4,7 +4,7 @@
 //! and results; ids may arrive as numbers or decimal strings).
 
 use super::builders::*;
-use super::{RpcError, map_engine_error, next_seq};
+use super::{RpcError, current_seq, map_engine_error, next_seq};
 use crate::engine::Engine;
 use crate::types::{AuthState, DialogSummary, Message as EngineMessage};
 use serde_json::{Map, Value, json};
@@ -586,4 +586,55 @@ pub fn messages_send_message(engine: &dyn Engine, params: &Value) -> Result<Valu
         }
     }
     Ok(envelope)
+}
+
+/// updates.getState: no params, no error (Web K retries on error, so this
+/// must never fail). Result is TL updates.state
+/// (webk/src/layer.d.ts:4234: pts, qts, date, seq, unread_count - all
+/// numbers): pts and seq are the current connector seq (see current_seq,
+/// shared with sendMessage/readHistory), qts is 0 (no private-update
+/// queue), date is now, unread_count sums the engine dialogs' unread
+/// counts (0 when the engine cannot list dialogs).
+pub fn updates_get_state(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    let seq = current_seq();
+    let unread_count: u64 = all_dialogs(engine)
+        .map(|dialogs| dialogs.iter().map(|dialog| u64::from(dialog.unread)).sum())
+        .unwrap_or(0);
+    Ok(json!({
+        "_": "updates.state",
+        "pts": seq,
+        "qts": 0,
+        "date": now_sec(),
+        "seq": seq,
+        "unread_count": unread_count,
+    }))
+}
+
+/// contacts.getContacts: no params used (TL hash accepted and ignored).
+/// Result is an empty TL contacts.contacts (webk/src/layer.d.ts:2629:
+/// contacts, saved_count, users): appUsersManager.fillContacts iterates
+/// contacts/users and reads saved_count, so all three fields are present.
+pub fn contacts_get_contacts(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    Ok(json!({
+        "_": "contacts.contacts",
+        "contacts": [],
+        "saved_count": 0,
+        "users": [],
+    }))
+}
+
+/// account.getContentSettings: no params. Result is TL
+/// account.contentSettings (webk/src/layer.d.ts:10537) with pFlags
+/// present and empty: both sensitive_enabled and sensitive_can_change
+/// are absent (= off), which is exactly how Web K reads them
+/// (appPrivacyManager.ts:73 reads pFlags.sensitive_enabled;
+/// helpers/restrictions.ts makeIgnoredRestrictionReasons does the same).
+pub fn account_get_content_settings(
+    _engine: &dyn Engine,
+    _params: &Value,
+) -> Result<Value, RpcError> {
+    Ok(json!({
+        "_": "account.contentSettings",
+        "pFlags": {},
+    }))
 }

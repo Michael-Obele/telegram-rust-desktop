@@ -1,0 +1,14 @@
+{
+  "method": "contacts.getContacts",
+  "setup": "ready",
+  "request": {
+    "hash": "0"
+  },
+  "expect_tag": "contacts.contacts",
+  "expect_keys": [
+    "_",
+    "contacts",
+    "saved_count",
+    "users"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "method": "account.getContentSettings",
+  "setup": "ready",
+  "request": {},
+  "expect_tag": "account.contentSettings",
+  "expect_keys": [
+    "_",
+    "pFlags"
+  ]
+}

@@ -8,7 +8,8 @@
 //!
 //! Batch 1 methods (8): auth.sendCode, auth.signIn, account.getPassword,
 //! messages.getDialogs, messages.getHistory, messages.sendMessage,
-//! users.getUsers, messages.readHistory.
+//! users.getUsers, messages.readHistory. C4 adds 3 (11 total):
+//! updates.getState, contacts.getContacts, account.getContentSettings.
 //!
 //! Error shape (picked, see RpcError): a rejected tl_invoke serialises as
 //! {error_code, error_message, code, type, message}. error_code/error_message
@@ -130,6 +131,12 @@ pub static REGISTRY: &[(&str, Handler)] = &[
     ("messages.sendMessage", handlers::messages_send_message),
     ("users.getUsers", handlers::users_get_users),
     ("messages.readHistory", handlers::messages_read_history),
+    ("updates.getState", handlers::updates_get_state),
+    ("contacts.getContacts", handlers::contacts_get_contacts),
+    (
+        "account.getContentSettings",
+        handlers::account_get_content_settings,
+    ),
 ];
 
 /// Method names in REGISTRY order (used by tests to require a fixture each).
@@ -171,6 +178,12 @@ static UPDATES_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn next_seq() -> u64 {
     UPDATES_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Current connector seq without consuming one (updates.getState pts/seq).
+/// 0 before the first sendMessage/readHistory in this process.
+pub(crate) fn current_seq() -> u64 {
+    UPDATES_SEQ.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]

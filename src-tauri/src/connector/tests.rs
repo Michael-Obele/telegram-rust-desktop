@@ -94,7 +94,7 @@ fn load_fixture(method: &str) -> Fixture {
 fn fixtures_cover_registry_and_dispatch_shapes() {
     let _guard = send_lock().lock().expect("send lock");
     let methods = registered_methods();
-    assert_eq!(methods.len(), 8, "batch 1 registry size");
+    assert_eq!(methods.len(), 11, "registry size (batch 1: 8, C4: +3)");
     // No missing or stray fixture files.
     let mut stems: HashSet<String> = HashSet::new();
     for entry in std::fs::read_dir(fixture_dir()).expect("fixture dir") {
@@ -377,4 +377,94 @@ fn rpc_error_serializes_both_shapes() {
     assert_eq!(value["code"], 400);
     assert_eq!(value["type"], "METHOD_NOT_IMPLEMENTED");
     assert_eq!(value["message"], "METHOD_NOT_IMPLEMENTED blah");
+}
+
+#[test]
+fn updates_get_state_shape_and_pts_tracks_connector_seq() {
+    let _guard = send_lock().lock().expect("send lock");
+    reset_seq_for_tests();
+    let engine = engine_for_setup("ready");
+    let expected_unread: u64 = engine
+        .dialogs_load("all")
+        .expect("dialogs")
+        .iter()
+        .map(|dialog| u64::from(dialog.unread))
+        .sum();
+    let initial = dispatch(&engine, "updates.getState", json!({})).expect("getState");
+    assert_eq!(initial["_"], "updates.state");
+    assert_eq!(
+        initial["pts"], 0,
+        "pts is the current connector seq (none consumed yet)"
+    );
+    assert_eq!(initial["seq"], 0);
+    assert_eq!(initial["qts"], 0);
+    assert!(initial["date"].as_i64().expect("date") > 0);
+    assert_eq!(initial["unread_count"], expected_unread);
+
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let sent = dispatch(
+        &engine,
+        "messages.sendMessage",
+        json!({"peer": input_peer_for_dialog(&alice), "message": "seq tracker", "random_id": 777101}),
+    )
+    .expect("send");
+    assert_eq!(sent["seq"], 1);
+    let after = dispatch(&engine, "updates.getState", json!({})).expect("getState after send");
+    assert_eq!(
+        after["pts"], 1,
+        "getState pts tracks the connector seq after a send"
+    );
+    assert_eq!(after["seq"], 1);
+}
+
+#[test]
+fn contacts_get_contacts_empty_shape() {
+    let engine = engine_for_setup("ready");
+    let value =
+        dispatch(&engine, "contacts.getContacts", json!({"hash": "0"})).expect("getContacts");
+    assert_eq!(value["_"], "contacts.contacts");
+    assert_eq!(value["contacts"], json!([]));
+    assert_eq!(value["users"], json!([]));
+    assert_eq!(value["saved_count"], 0);
+}
+
+#[test]
+fn account_get_content_settings_shape() {
+    let engine = engine_for_setup("ready");
+    let value =
+        dispatch(&engine, "account.getContentSettings", json!({})).expect("getContentSettings");
+    assert_eq!(value["_"], "account.contentSettings");
+    assert_eq!(
+        value["pFlags"],
+        json!({}),
+        "pFlags present, both sensitive flags off"
+    );
+    assert!(value["pFlags"].get("sensitive_enabled").is_none());
+    assert!(value["pFlags"].get("sensitive_can_change").is_none());
+}
+
+#[test]
+fn notify_settings_shape_matches_peer_notify_settings_tl() {
+    // webk/src/layer.d.ts:2371 peerNotifySettings: show_previews / silent /
+    // mute_until are the fields Web K reads; builders.rs:224 is pinned here.
+    let engine = engine_for_setup("ready");
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let unmuted = notify_settings_for_dialog(&alice);
+    assert_eq!(unmuted["_"], "peerNotifySettings");
+    assert_eq!(unmuted["show_previews"], true);
+    assert_eq!(unmuted["silent"], false);
+    assert_eq!(
+        unmuted["mute_until"],
+        if alice.muted { 2147483647 } else { 0 }
+    );
+    let mut muted = alice.clone();
+    muted.muted = true;
+    let muted_settings = notify_settings_for_dialog(&muted);
+    assert_eq!(muted_settings["mute_until"], 2147483647);
 }

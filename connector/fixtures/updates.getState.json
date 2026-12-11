@@ -1,0 +1,14 @@
+{
+  "method": "updates.getState",
+  "setup": "ready",
+  "request": {},
+  "expect_tag": "updates.state",
+  "expect_keys": [
+    "_",
+    "pts",
+    "qts",
+    "date",
+    "seq",
+    "unread_count"
+  ]
+}
