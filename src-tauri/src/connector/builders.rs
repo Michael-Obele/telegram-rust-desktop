@@ -1,0 +1,641 @@
+//! Shared TL object builders: deterministic peer/message ids and the
+//! user / chat / peer / message / dialog JSON shapes Web K reads
+//! (webk/src/layer.d.ts). Every builder here sets pFlags to an object
+//! (possibly empty) because the TL deserializer always produces one and
+//! Web K code assigns into message.pFlags / user.pFlags directly.
+//!
+//! Byte fields (SRP salts etc., see handlers::account_get_password) are
+//! emitted as JSON arrays of numbers 0..=255. The C3 shim converts those
+//! arrays in byte-typed fields to Uint8Array, matching what the real TL
+//! deserializer hands Web K. Long ids are emitted as JSON numbers; all
+//! minted ids stay below 2^31 so they are exact in JS.
+
+use crate::engine::{Engine, SPIKE_CHAT_ID};
+use crate::types::{DialogSummary, Message as EngineMessage};
+use serde_json::{Map, Value, json};
+
+/// FNV-1a 64-bit over the key bytes. Stable across runs and processes:
+/// no RandomState, no per-process seed.
+pub fn fnv1a64(key: &str) -> u64 {
+    let mut hash: u64 = 14695981039346656037;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+/// Map any key to a deterministic positive id in
+/// [1_000_000_007, 2_000_000_006]. Collision risk: ~1e9 buckets, so by the
+/// birthday bound collisions become likely around ~37k distinct keys and
+/// certain well before a million. That is acceptable for the 12-dialog
+/// mock; a real TDLib engine must supply real int64 ids instead (and emit
+/// them as strings per CONNECTOR-SEAM.md section 10.3). Reverse lookups
+/// resolve the first match, so a collision degrades to the wrong dialog
+/// rather than an error: another reason this mapping is mock-only.
+pub fn stable_id(key: &str) -> i64 {
+    1_000_000_007 + (fnv1a64(key) % 1_000_000_000) as i64
+}
+
+pub fn user_id_for_chat(chat_id: &str) -> i64 {
+    stable_id(&format!("user:{chat_id}"))
+}
+
+pub fn channel_id_for_chat(chat_id: &str) -> i64 {
+    stable_id(&format!("channel:{chat_id}"))
+}
+
+pub fn basic_chat_id_for_chat(chat_id: &str) -> i64 {
+    stable_id(&format!("chat:{chat_id}"))
+}
+
+pub fn self_user_id() -> i64 {
+    stable_id("user:self")
+}
+
+pub fn author_user_id(display_name: &str) -> i64 {
+    stable_id(&format!("author:{display_name}"))
+}
+
+fn access_hash_for(kind_segment: &str, key: &str) -> i64 {
+    stable_id(&format!("access:{kind_segment}:{key}"))
+}
+
+/// The TL numeric id for a dialog of the given kind, as carried in
+/// user_id / channel_id / chat_id fields per kind.
+fn tl_peer_numeric_id(dialog: &DialogSummary) -> i64 {
+    match dialog.kind.as_str() {
+        "user" => user_id_for_chat(&dialog.chat_id),
+        "channel" => channel_id_for_chat(&dialog.chat_id),
+        _ => basic_chat_id_for_chat(&dialog.chat_id),
+    }
+}
+
+fn kind_segment(kind: &str) -> &str {
+    match kind {
+        "user" => "user",
+        "channel" => "channel",
+        _ => "chat",
+    }
+}
+
+/// Output peer ({_: peerUser|peerChat|peerChannel}) for a dialog.
+pub fn peer_object_for_dialog(dialog: &DialogSummary) -> Value {
+    match dialog.kind.as_str() {
+        "user" => json!({"_": "peerUser", "user_id": user_id_for_chat(&dialog.chat_id)}),
+        "channel" => {
+            json!({"_": "peerChannel", "channel_id": channel_id_for_chat(&dialog.chat_id)})
+        }
+        _ => json!({"_": "peerChat", "chat_id": basic_chat_id_for_chat(&dialog.chat_id)}),
+    }
+}
+
+/// Input peer (inputPeerUser|inputPeerChat|inputPeerChannel) for a dialog,
+/// with a deterministic dummy access_hash (Web K echoes it back in params;
+/// the resolver matches on the id only, see resolve_peer).
+pub fn input_peer_for_dialog(dialog: &DialogSummary) -> Value {
+    let access_hash = access_hash_for(kind_segment(&dialog.kind), &dialog.chat_id);
+    match dialog.kind.as_str() {
+        "user" => json!({
+            "_": "inputPeerUser",
+            "user_id": user_id_for_chat(&dialog.chat_id),
+            "access_hash": access_hash,
+        }),
+        "channel" => json!({
+            "_": "inputPeerChannel",
+            "channel_id": channel_id_for_chat(&dialog.chat_id),
+            "access_hash": access_hash,
+        }),
+        _ => json!({
+            "_": "inputPeerChat",
+            "chat_id": basic_chat_id_for_chat(&dialog.chat_id),
+        }),
+    }
+}
+
+fn split_name(title: &str) -> (String, String) {
+    match title.split_once(' ') {
+        Some((first, rest)) => (first.to_string(), rest.trim().to_string()),
+        None => (title.to_string(), String::new()),
+    }
+}
+
+fn status_object(online: bool, last_at_ms: i64, now_sec: i64) -> Value {
+    if online {
+        json!({"_": "userStatusOnline", "expires": now_sec + 300})
+    } else {
+        json!({"_": "userStatusOffline", "was_online": (last_at_ms / 1000).max(0)})
+    }
+}
+
+fn user_object(id: i64, access_key: &str, title: &str, p_flags: Value, status: Value) -> Value {
+    let (first_name, last_name) = split_name(title);
+    let mut object = Map::new();
+    object.insert("_".to_string(), json!("user"));
+    object.insert("pFlags".to_string(), p_flags);
+    object.insert("id".to_string(), json!(id));
+    object.insert(
+        "access_hash".to_string(),
+        json!(access_hash_for("user", access_key)),
+    );
+    object.insert("first_name".to_string(), json!(first_name));
+    if !last_name.is_empty() {
+        object.insert("last_name".to_string(), json!(last_name));
+    }
+    object.insert("photo".to_string(), json!({"_": "userProfilePhotoEmpty"}));
+    object.insert("status".to_string(), status);
+    Value::Object(object)
+}
+
+/// The signed-in self user ({_: user, pFlags.self}) from accounts_list.
+/// Phone is omitted: the engine only exposes a masked form.
+pub fn self_user_object(engine: &dyn Engine, _now_sec: i64) -> Value {
+    let (title, _) = engine
+        .accounts_list()
+        .ok()
+        .and_then(|mut accounts| accounts.drain(..).next())
+        .map(|account| (account.display_name.clone(), account.phone_masked.clone()))
+        .unwrap_or_else(|| ("Spike Account".to_string(), None));
+    user_object(
+        self_user_id(),
+        "self",
+        &title,
+        json!({"self": true, "contact": true}),
+        json!({"_": "userStatusEmpty"}),
+    )
+}
+
+/// User object for a kind "user" dialog (the peer is the user).
+pub fn user_object_for_dialog(dialog: &DialogSummary, now_sec: i64) -> Value {
+    user_object(
+        user_id_for_chat(&dialog.chat_id),
+        &dialog.chat_id,
+        &dialog.title,
+        json!({"contact": true}),
+        status_object(dialog.online, dialog.last_at, now_sec),
+    )
+}
+
+/// User object for a message author known only by display name (group
+/// members in the mock are names, not dialogs). Ids are name hashes, so
+/// the same name in different chats maps to the same user id here even
+/// though the engine has no real member registry.
+pub fn user_object_for_author(display_name: &str) -> Value {
+    user_object(
+        author_user_id(display_name),
+        display_name,
+        display_name,
+        json!({}),
+        json!({"_": "userStatusRecently", "pFlags": {}}),
+    )
+}
+
+/// Chat object for group/channel dialogs; None for user dialogs (those
+/// are users, not chats). participants_count and date are placeholders:
+/// the engine stores neither a member count nor a creation date, so both
+/// derive from the dialog summary (0 members, last-activity date).
+pub fn chat_object_for_dialog(dialog: &DialogSummary) -> Option<Value> {
+    let date_sec = (dialog.last_at / 1000).max(0);
+    match dialog.kind.as_str() {
+        "group" => Some(json!({
+            "_": "chat",
+            "pFlags": {},
+            "id": basic_chat_id_for_chat(&dialog.chat_id),
+            "title": dialog.title,
+            "photo": {"_": "chatPhotoEmpty"},
+            "participants_count": 0,
+            "date": date_sec,
+            "version": 1,
+        })),
+        "channel" => Some(json!({
+            "_": "channel",
+            "pFlags": {"broadcast": true, "creator": true},
+            "id": channel_id_for_chat(&dialog.chat_id),
+            "access_hash": access_hash_for("channel", &dialog.chat_id),
+            "title": dialog.title,
+            "photo": {"_": "chatPhotoEmpty"},
+            "date": date_sec,
+            "participants_count": 0,
+        })),
+        _ => None,
+    }
+}
+
+pub fn notify_settings_for_dialog(dialog: &DialogSummary) -> Value {
+    json!({
+        "_": "peerNotifySettings",
+        "show_previews": true,
+        "silent": false,
+        "mute_until": if dialog.muted { 2147483647 } else { 0 },
+    })
+}
+
+/// Locally sent messages live above this id (engine ids m-local-<k>).
+/// Keeps them clear of generated ids (1..=10000 in the mock).
+pub const LOCAL_MESSAGE_ID_BASE: i64 = 1_500_000_000;
+
+/// Trailing generated index of an engine message id, if any:
+/// "m-<n>" (spike chat) or "<chat>-m-<n>" (other chats).
+fn generated_index(engine_id: &str) -> Option<i64> {
+    if let Some(rest) = engine_id.strip_prefix("m-") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<i64>().ok();
+        }
+    }
+    let idx = engine_id.rfind("-m-")?;
+    let rest = &engine_id[idx + 3..];
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        rest.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+/// TL message id (int) for an engine message id in a given chat.
+/// Generated rows reuse their index n (per-chat scope: Web K keys
+/// messages by peer + id, and channels by channel id + id). Sent rows
+/// map to LOCAL_MESSAGE_ID_BASE + k. Anything else falls back to a
+/// name hash in [1000, 900999]; that fallback is not reversible, so
+/// offset_id paging against such a message fails with
+/// MESSAGE_ID_INVALID instead of silently paging wrong (documented
+/// batch-1 limit; the mock only produces the reversible shapes above).
+pub fn tl_message_id_str(chat_id: &str, engine_id: &str) -> i64 {
+    if let Some(rest) = engine_id.strip_prefix("m-local-") {
+        if let Ok(k) = rest.parse::<i64>() {
+            return LOCAL_MESSAGE_ID_BASE + k;
+        }
+    }
+    if let Some(n) = generated_index(engine_id) {
+        return if n > 0 { n } else { 1 };
+    }
+    1000 + (stable_id(&format!("message:{chat_id}:{engine_id}")) % 900_000)
+}
+
+pub fn tl_message_id(message: &EngineMessage) -> i64 {
+    tl_message_id_str(&message.chat_id, &message.id)
+}
+
+/// Reverse of tl_message_id_str for the reversible shapes.
+pub fn engine_message_id_for_tl(chat_id: &str, tl_id: i64) -> String {
+    if tl_id >= LOCAL_MESSAGE_ID_BASE {
+        format!("m-local-{}", tl_id - LOCAL_MESSAGE_ID_BASE)
+    } else if chat_id == SPIKE_CHAT_ID {
+        format!("m-{tl_id}")
+    } else {
+        format!("{chat_id}-m-{tl_id}")
+    }
+}
+
+fn media_id_for(message: &EngineMessage) -> i64 {
+    let label = message
+        .media
+        .label
+        .as_deref()
+        .unwrap_or(&message.media.kind);
+    stable_id(&format!(
+        "media:{}:{}:{}",
+        message.chat_id, message.id, label
+    ))
+}
+
+/// Placeholder TL media for engine media rows. The mock carries only a
+/// kind + label (CONTRACT.md: no binary), so photos become photoEmpty
+/// and documents documentEmpty with deterministic ids. Nothing here is
+/// downloadable; upload.getFile is a later batch.
+fn media_object_for(message: &EngineMessage) -> Option<Value> {
+    match message.media.kind.as_str() {
+        "none" => None,
+        "photo" => Some(json!({
+            "_": "messageMediaPhoto",
+            "pFlags": {},
+            "photo": {"_": "photoEmpty", "id": media_id_for(message)},
+        })),
+        "video" | "voice" | "file" => {
+            let p_flags = if message.media.kind == "voice" {
+                json!({"voice": true})
+            } else {
+                json!({})
+            };
+            Some(json!({
+                "_": "messageMediaDocument",
+                "pFlags": p_flags,
+                "document": {"_": "documentEmpty", "id": media_id_for(message)},
+            }))
+        }
+        _ => Some(json!({"_": "messageMediaUnsupported"})),
+    }
+}
+
+fn reactions_object_for(message: &EngineMessage) -> Option<Value> {
+    if message.reactions.is_empty() {
+        return None;
+    }
+    let results: Vec<Value> = message
+        .reactions
+        .iter()
+        .map(|reaction| {
+            let mut entry = Map::new();
+            entry.insert("_".to_string(), json!("reactionCount"));
+            entry.insert(
+                "reaction".to_string(),
+                json!({"_": "reactionEmoji", "emoticon": reaction.emoji}),
+            );
+            entry.insert("count".to_string(), json!(reaction.count));
+            if reaction.mine {
+                entry.insert("chosen_order".to_string(), json!(0));
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    Some(json!({
+        "_": "messageReactions",
+        "pFlags": {},
+        "results": results,
+    }))
+}
+
+fn author_peer_for(message: &EngineMessage, dialog: Option<&DialogSummary>) -> Value {
+    if message.from_me {
+        return json!({"_": "peerUser", "user_id": self_user_id()});
+    }
+    if let Some(dialog) = dialog {
+        if dialog.kind == "user" && message.author == dialog.title {
+            return json!({"_": "peerUser", "user_id": user_id_for_chat(&dialog.chat_id)});
+        }
+    }
+    json!({"_": "peerUser", "user_id": author_user_id(&message.author)})
+}
+
+/// User object for a message author in context (self / dialog peer /
+/// hashed display name). Used to fill users[] envelopes.
+pub fn author_user_object_for(
+    engine: &dyn Engine,
+    message: &EngineMessage,
+    dialog: Option<&DialogSummary>,
+    now_sec: i64,
+) -> Value {
+    if message.from_me {
+        return self_user_object(engine, now_sec);
+    }
+    if let Some(dialog) = dialog {
+        if dialog.kind == "user" && message.author == dialog.title {
+            return user_object_for_dialog(dialog, now_sec);
+        }
+    }
+    user_object_for_author(&message.author)
+}
+
+fn peer_object_for_message(message: &EngineMessage, dialog: Option<&DialogSummary>) -> Value {
+    match dialog {
+        Some(dialog) => peer_object_for_dialog(dialog),
+        None => json!({
+            "_": "peerChat",
+            "chat_id": basic_chat_id_for_chat(&message.chat_id),
+        }),
+    }
+}
+
+/// TL {_: message} for an engine message. edit_date mirrors date when
+/// edited (the engine stores no edit timestamp).
+pub fn message_object(message: &EngineMessage, dialog: Option<&DialogSummary>) -> Value {
+    let date_sec = (message.at / 1000).max(0);
+    let mut p_flags = Map::new();
+    if message.from_me {
+        p_flags.insert("out".to_string(), json!(true));
+    }
+    if let Some(dialog) = dialog {
+        if dialog.kind == "channel" {
+            p_flags.insert("post".to_string(), json!(true));
+        }
+    }
+    let mut object = Map::new();
+    object.insert("_".to_string(), json!("message"));
+    object.insert("pFlags".to_string(), Value::Object(p_flags));
+    object.insert("id".to_string(), json!(tl_message_id(message)));
+    object.insert("from_id".to_string(), author_peer_for(message, dialog));
+    object.insert(
+        "peer_id".to_string(),
+        peer_object_for_message(message, dialog),
+    );
+    if let Some(reply_to_id) = &message.reply_to_id {
+        object.insert(
+            "reply_to".to_string(),
+            json!({
+                "_": "messageReplyHeader",
+                "reply_to_msg_id": tl_message_id_str(&message.chat_id, reply_to_id),
+            }),
+        );
+    }
+    object.insert("date".to_string(), json!(date_sec));
+    object.insert("message".to_string(), json!(message.text));
+    if message.edited {
+        object.insert("edit_date".to_string(), json!(date_sec));
+    }
+    if let Some(media) = media_object_for(message) {
+        object.insert("media".to_string(), media);
+    }
+    if let Some(reactions) = reactions_object_for(message) {
+        object.insert("reactions".to_string(), reactions);
+    }
+    Value::Object(object)
+}
+
+/// TL {_: dialog} for a dialog summary plus its top engine message id.
+/// read_inbox_max_id / read_outbox_max_id are approximations from the
+/// summary flags (engine stores last_read / last_from_me only).
+pub fn dialog_object(dialog: &DialogSummary, top_engine_message_id: Option<&str>) -> Value {
+    let top_message = top_engine_message_id
+        .map(|id| tl_message_id_str(&dialog.chat_id, id))
+        .unwrap_or(0);
+    let mut p_flags = Map::new();
+    if dialog.pinned {
+        p_flags.insert("pinned".to_string(), json!(true));
+    }
+    let mut object = Map::new();
+    object.insert("_".to_string(), json!("dialog"));
+    object.insert("pFlags".to_string(), Value::Object(p_flags));
+    object.insert("peer".to_string(), peer_object_for_dialog(dialog));
+    object.insert("top_message".to_string(), json!(top_message));
+    object.insert(
+        "read_inbox_max_id".to_string(),
+        json!(if dialog.last_read { top_message } else { 0 }),
+    );
+    object.insert(
+        "read_outbox_max_id".to_string(),
+        json!(if dialog.last_from_me { top_message } else { 0 }),
+    );
+    object.insert("unread_count".to_string(), json!(dialog.unread));
+    object.insert("unread_mentions_count".to_string(), json!(0));
+    object.insert("unread_reactions_count".to_string(), json!(0));
+    object.insert("unread_poll_votes_count".to_string(), json!(0));
+    object.insert(
+        "notify_settings".to_string(),
+        notify_settings_for_dialog(dialog),
+    );
+    if dialog.archived {
+        object.insert("folder_id".to_string(), json!(1));
+    }
+    Value::Object(object)
+}
+
+/// Parse a JSON long that Web K may send as a number or a decimal string
+/// (CONNECTOR-SEAM.md section 10.3: longs travel as strings above 2^53;
+/// batch-1 minted ids are small, but accept both forms).
+pub fn parse_i64_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|f| f as i64)),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+pub fn all_dialogs(engine: &dyn Engine) -> Result<Vec<DialogSummary>, super::RpcError> {
+    engine
+        .dialogs_load("all")
+        .map_err(|err| super::map_engine_error(err, Some("INVALID_PARAMS")))
+}
+
+fn resolve_numeric_peer(
+    dialogs: &[DialogSummary],
+    numeric_id: i64,
+    kind_hint: Option<&str>,
+) -> Result<DialogSummary, super::RpcError> {
+    for dialog in dialogs {
+        let matches = match kind_hint {
+            Some("user") => {
+                dialog.kind == "user" && user_id_for_chat(&dialog.chat_id) == numeric_id
+            }
+            Some("channel") => {
+                dialog.kind == "channel" && channel_id_for_chat(&dialog.chat_id) == numeric_id
+            }
+            Some("chat") => {
+                dialog.kind == "group" && basic_chat_id_for_chat(&dialog.chat_id) == numeric_id
+            }
+            _ => tl_peer_numeric_id(dialog) == numeric_id,
+        };
+        if matches {
+            return Ok(dialog.clone());
+        }
+    }
+    Err(super::RpcError::bad_request_detail(
+        "PEER_ID_INVALID",
+        format!("unknown peer id {numeric_id}"),
+    ))
+}
+
+/// Resolve a TL peer-ish param (InputPeer / Peer / InputUser / InputChannel,
+/// numeric id, or a bare engine chatId string) to the engine dialog.
+/// inputPeerSelf / inputPeerEmpty have no mock dialog and are rejected.
+pub fn resolve_peer(engine: &dyn Engine, peer: &Value) -> Result<DialogSummary, super::RpcError> {
+    let dialogs = all_dialogs(engine)?;
+    resolve_peer_with_dialogs(&dialogs, peer)
+}
+
+pub fn resolve_peer_with_dialogs(
+    dialogs: &[DialogSummary],
+    peer: &Value,
+) -> Result<DialogSummary, super::RpcError> {
+    match peer {
+        Value::Number(_) => {
+            let numeric_id = parse_i64_value(peer).ok_or_else(|| {
+                super::RpcError::bad_request_detail("PEER_ID_INVALID", "peer id is not an integer")
+            })?;
+            resolve_numeric_peer(dialogs, numeric_id, None)
+        }
+        Value::String(text) => {
+            if let Ok(numeric_id) = text.trim().parse::<i64>() {
+                resolve_numeric_peer(dialogs, numeric_id, None)
+            } else if let Some(dialog) = dialogs.iter().find(|d| d.chat_id == *text) {
+                Ok(dialog.clone())
+            } else {
+                Err(super::RpcError::bad_request_detail(
+                    "PEER_ID_INVALID",
+                    format!("unknown peer {text}"),
+                ))
+            }
+        }
+        Value::Object(map) => {
+            let tag = map.get("_").and_then(Value::as_str).unwrap_or("");
+            if tag == "inputPeerEmpty" || tag == "inputPeerSelf" || tag == "inputUserEmpty" {
+                return Err(super::RpcError::bad_request_detail(
+                    "PEER_ID_INVALID",
+                    format!("{tag} has no mock dialog"),
+                ));
+            }
+            // FromMessage wrappers carry the real peer in "peer".
+            if tag.contains("FromMessage") {
+                if let Some(inner) = map.get("peer") {
+                    return resolve_peer_with_dialogs(dialogs, inner);
+                }
+            }
+            let kind_hint = if map.contains_key("user_id") {
+                Some("user")
+            } else if map.contains_key("channel_id") {
+                Some("channel")
+            } else if map.contains_key("chat_id") {
+                Some("chat")
+            } else {
+                None
+            };
+            for key in ["user_id", "channel_id", "chat_id", "id"] {
+                if let Some(value) = map.get(key) {
+                    let numeric_id = parse_i64_value(value).ok_or_else(|| {
+                        super::RpcError::bad_request_detail(
+                            "PEER_ID_INVALID",
+                            format!("{key} is not an integer"),
+                        )
+                    })?;
+                    return resolve_numeric_peer(dialogs, numeric_id, kind_hint);
+                }
+            }
+            Err(super::RpcError::bad_request_detail(
+                "PEER_ID_INVALID",
+                "peer object carries no id",
+            ))
+        }
+        _ => Err(super::RpcError::bad_request_detail(
+            "PEER_ID_INVALID",
+            "peer must be an object or id",
+        )),
+    }
+}
+
+/// Resolve one users.getUsers entry (InputUser / numeric id) to a TL user
+/// object. Unknown ids become {_: userEmpty, id} (honest: the engine has
+/// no such user) rather than a fabricated full user.
+pub fn user_object_for_input_user(
+    engine: &dyn Engine,
+    input: &Value,
+    now_sec: i64,
+) -> Result<Value, super::RpcError> {
+    let tag = input.get("_").and_then(Value::as_str).unwrap_or("");
+    if tag == "inputUserSelf" || tag == "inputPeerSelf" {
+        return Ok(self_user_object(engine, now_sec));
+    }
+    let numeric_id: Option<i64> = match input {
+        Value::Object(_) => input
+            .get("user_id")
+            .or_else(|| input.get("id"))
+            .and_then(parse_i64_value),
+        _ => parse_i64_value(input),
+    };
+    let Some(numeric_id) = numeric_id else {
+        return Err(super::RpcError::bad_request_detail(
+            "USER_ID_INVALID",
+            "user entry carries no id",
+        ));
+    };
+    if numeric_id == self_user_id() {
+        return Ok(self_user_object(engine, now_sec));
+    }
+    let dialogs = all_dialogs(engine)?;
+    if let Some(dialog) = dialogs
+        .iter()
+        .find(|d| d.kind == "user" && user_id_for_chat(&d.chat_id) == numeric_id)
+    {
+        return Ok(user_object_for_dialog(dialog, now_sec));
+    }
+    Ok(json!({"_": "userEmpty", "id": numeric_id}))
+}

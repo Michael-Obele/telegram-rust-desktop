@@ -1,0 +1,25 @@
+{
+  "method": "users.getUsers",
+  "setup": "ready",
+  "request": {
+    "id": [
+      {
+        "_": "inputUserSelf"
+      },
+      {
+        "_": "inputUser",
+        "user_id": 1160034779,
+        "access_hash": 1480152269
+      }
+    ]
+  },
+  "expect_tag": "user",
+  "expect_keys": [
+    "_",
+    "id",
+    "access_hash",
+    "first_name",
+    "pFlags"
+  ],
+  "expect_array_len": 2
+}

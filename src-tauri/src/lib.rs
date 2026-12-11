@@ -1,3 +1,4 @@
+pub mod connector;
 pub mod engine;
 pub mod secrets;
 pub mod types;
@@ -293,6 +294,15 @@ fn settings_set(state: tauri::State<'_, AppState>, patch: SettingsPatch) -> Engi
     state.engine.settings_set(patch)
 }
 
+#[tauri::command]
+fn tl_invoke(
+    state: tauri::State<'_, AppState>,
+    method: String,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, connector::RpcError> {
+    connector::dispatch(&*state.engine, &method, params)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -328,7 +338,8 @@ pub fn run() {
             media_cancel,
             search_messages,
             settings_get,
-            settings_set
+            settings_set,
+            tl_invoke
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

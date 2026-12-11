@@ -1,0 +1,19 @@
+{
+  "method": "auth.signIn",
+  "setup": "wait_code",
+  "request": {
+    "phone_number": "+1 555 123 4567",
+    "phone_code_hash": "fixture-hash",
+    "phone_code": "12345"
+  },
+  "expect_tag": null,
+  "expect_keys": [
+    "error_code",
+    "error_message",
+    "code",
+    "type",
+    "message"
+  ],
+  "expect_error_code": 401,
+  "expect_error_type": "SESSION_PASSWORD_NEEDED"
+}

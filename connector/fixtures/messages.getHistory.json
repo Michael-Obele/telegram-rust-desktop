@@ -1,0 +1,25 @@
+{
+  "method": "messages.getHistory",
+  "setup": "ready",
+  "request": {
+    "peer": {
+      "_": "inputPeerUser",
+      "user_id": 1160034779,
+      "access_hash": 1480152269
+    },
+    "offset_id": 0,
+    "offset_date": 0,
+    "add_offset": 0,
+    "limit": 3,
+    "max_id": 0,
+    "min_id": 0,
+    "hash": 0
+  },
+  "expect_tag": "messages.messages",
+  "expect_keys": [
+    "_",
+    "messages",
+    "chats",
+    "users"
+  ]
+}

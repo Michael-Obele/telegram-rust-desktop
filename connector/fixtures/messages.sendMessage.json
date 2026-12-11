@@ -1,0 +1,22 @@
+{
+  "method": "messages.sendMessage",
+  "setup": "ready",
+  "request": {
+    "peer": {
+      "_": "inputPeerUser",
+      "user_id": 1160034779,
+      "access_hash": 1480152269
+    },
+    "message": "hello from fixture",
+    "random_id": 424242001
+  },
+  "expect_tag": "updates",
+  "expect_keys": [
+    "_",
+    "updates",
+    "users",
+    "chats",
+    "date",
+    "seq"
+  ]
+}
