@@ -75,8 +75,11 @@ Edited upstream files (exactly two functions):
 
 ## Sync system (what makes it permanent in practice)
 
-- Fork hygiene: webk/ is its own git repo. Base commit = pristine upstream snapshot, tagged
-  upstream-9d427e7. Branch connector carries ONLY connector commits (new files + 2 touchpoints).
+- Fork hygiene: webk/ is its own git repo SHARING HISTORY with upstream (a snapshot commit with
+  no merge base makes every future sync conflict everywhere — drill-proven 2026-12-11 and fixed).
+  Tag upstream-9d427e7 sits on the real upstream commit; branch connector carries ONLY connector
+  commits (new files + 2 touchpoints) cherry-picked onto it. scripts/webk-connector.patch in this
+  repo reproduces those commits on a fresh clone (scripts/webk-fork-init.sh).
   scripts/webk-fork-init.sh reproduces webk/ from upstream at the pin for a fresh clone.
 - scripts/webk-sync.sh: fetch upstream master, merge into connector branch, print conflict files;
   FAILS if any conflict file is outside the touchpoint allowlist (the two edited files).

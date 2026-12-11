@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Reproduce the pinned Web K fork snapshot into webk/ (see docs/CONNECTOR-PLAN.md).
+# Reproduce the Web K fork: clone upstream at the pin, branch connector, apply the
+# connector patch stored in this repo (scripts/webk-connector.patch).
+# The fork shares history with upstream so future syncs are ordinary merges
+# (see docs/CONNECTOR-PLAN.md). Run from repo root.
 set -euo pipefail
 PIN=9d427e7
 rm -rf webk
-git clone --depth 1 https://github.com/morethanwords/tweb.git webk
+git clone --depth 300 https://github.com/morethanwords/tweb.git webk
 cd webk
 git checkout $PIN
-rm -rf .git
-git init -q -b connector
-git add -A
-git commit -qm 'upstream snapshot 9d427e7 (2026-12-04)'
-git tag upstream-9d427e7
-echo "webk/ ready at pin $PIN on branch connector"
+git tag upstream-$PIN
+git checkout -b connector
+git am ../scripts/webk-connector.patch
+echo "webk/ ready: pin $PIN, branch connector, connector patch applied"

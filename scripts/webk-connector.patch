@@ -1,0 +1,809 @@
+From 2e8522f75e0a9159d85e2be57d5593da59a5241d Mon Sep 17 00:00:00 2001
+From: telegram-rust-desktop <dev@local>
+Date: Fri, 11 Dec 2026 02:43:19 +0100
+Subject: [PATCH 1/2] connector: fake networker + tauri bridge + 2 touchpoints
+ (C3)
+
+---
+ src/lib/apiManagerProxy.ts           |   6 +-
+ src/lib/appManagers/apiManager.ts    |  11 +
+ src/lib/connectors/tauriBridge.ts    | 434 +++++++++++++++++++++++++++
+ src/lib/connectors/tauriNetworker.ts | 186 ++++++++++++
+ 4 files changed, 636 insertions(+), 1 deletion(-)
+ create mode 100644 src/lib/connectors/tauriBridge.ts
+ create mode 100644 src/lib/connectors/tauriNetworker.ts
+
+diff --git a/src/lib/apiManagerProxy.ts b/src/lib/apiManagerProxy.ts
+index dc7abd30..cedda923 100644
+--- a/src/lib/apiManagerProxy.ts
++++ b/src/lib/apiManagerProxy.ts
+@@ -101,6 +101,7 @@ import type {
+   CommunityPeerLinkRequestsState
+ } from '@appManagers/appCommunitiesManager';
+ import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
++import {isConnectorEnabled} from '@lib/connectors/tauriBridge';
+ 
+ 
+ export type Mirrors = {
+@@ -1165,10 +1166,13 @@ class ApiManagerProxy extends MTProtoMessagePort {
+       return;
+     }
+ 
+-    if(Modes.noWorker) {
++    if(Modes.noWorker || isConnectorEnabled()) {
+       // Loop both ends of a MessageChannel back into the same realm so the
+       // worker module's listeners run in the main thread under the same call
+       // stack as the proxy. start-preview / dev only — multi-tab dedup is lost.
++      // [connector] the same in-process loopback when the connector is enabled
++      // (VITE_CONNECTOR=tauri or under Tauri): managers must run in the window
++      // realm, the only realm with __TAURI_INTERNALS__ for tl_invoke.
+       const channel = new MessageChannel();
+       this.attachPort(channel.port1);
+       this.closeMTProtoWorker = () => channel.port1.close();
+diff --git a/src/lib/appManagers/apiManager.ts b/src/lib/appManagers/apiManager.ts
+index eda7f89b..6bd2882b 100644
+--- a/src/lib/appManagers/apiManager.ts
++++ b/src/lib/appManagers/apiManager.ts
+@@ -51,6 +51,7 @@ import TempAuthKeys, {StoredTempAuthKey} from '@lib/mtproto/tempAuthKeys';
+  */
+ import globalRootScope from '@lib/rootScope';
+ import RepayRequestHandler from '@appManagers/utils/repayRequestHandler';
++import {getTauriNetworker, isConnectorEnabled} from '@lib/connectors/tauriNetworker';
+ 
+ const PREMIUM_FILE_NETWORKERS_COUNT = 6;
+ const REGULAR_FILE_NETWORKERS_COUNT = 3;
+@@ -643,6 +644,16 @@ export class ApiManager extends ApiManagerMethods {
+   }
+ 
+   public getNetworker(dcId: DcId, options: InvokeApiOptions = {}): Promise<MTPNetworker> {
++    // * [connector] Tauri/Rust backend (VITE_CONNECTOR=tauri, or running under Tauri): no auth key, transport or
++    // * DC dance - the fake networker's wrapApiCall goes straight to tl_invoke (@lib/connectors/tauriNetworker).
++    // * Synthesized updates land in the same factory sink real transport feeds (setUpdatesProcessor below),
++    // * read dynamically so a sink registered after this call still receives them. Disabled: unchanged below.
++    if(isConnectorEnabled()) {
++      const networker = getTauriNetworker({dcId});
++      networker.setUpdatesProcessor((obj) => this.networkerFactory.updatesProcessor?.(obj));
++      return Promise.resolve(networker as unknown as MTPNetworker);
++    }
++
+     const connectionType: ConnectionType = options.fileDownload ? 'download' : (options.fileUpload ? 'upload' : 'client');
+     // const connectionType: ConnectionType = 'client';
+ 
+diff --git a/src/lib/connectors/tauriBridge.ts b/src/lib/connectors/tauriBridge.ts
+new file mode 100644
+index 00000000..402ba4a5
+--- /dev/null
++++ b/src/lib/connectors/tauriBridge.ts
+@@ -0,0 +1,434 @@
++
++/*
++ * [connector] Tauri bridge for the Web K fork (connector branch only).
++ *
++ * One seam between Web K managers and the Rust backend: every TL call goes
++ * out as Tauri invoke("tl_invoke", {method, params}) and comes back as a
++ * TL-shaped JSON result (see CONNECTOR-SEAM.md §10 / CONTRACT.md).
++ *
++ * Deliberately standalone: no @tauri-apps/api import (webk does not depend
++ * on it) and no webk helper imports, so this file typechecks on its own and
++ * is safe in the tab realm, where the connector forces managers in-process
++ * (window.__TAURI_INTERNALS__ exists only there).
++ *
++ * Outside Tauri (plain browser preview) a clearly-labelled in-memory mock
++ * implements the 8 batch-1 methods so the login -> dialogs -> history ->
++ * send smoke can run with no backend. The mock is NOT real Telegram data.
++ */
++
++type TauriInternals = {
++  invoke: <T = any>(cmd: string, args?: Record<string, any>) => Promise<T>;
++  transformCallback?: (callback: (...args: any[]) => any, once?: boolean) => number;
++};
++
++type TauriGlobal = {
++  event?: {
++    listen: (event: string, handler: (e: any) => void) => Promise<() => void>;
++  };
++};
++
++export type TlUpdateHandler = (updates: any) => void;
++
++/** Tauri detection, same test as CONTRACT.md: window.__TAURI_INTERNALS__ present. */
++export function isTauri(): boolean {
++  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
++}
++
++function tauriInternals(): TauriInternals | undefined {
++  if(!isTauri()) {
++    return undefined;
++  }
++
++  return (window as any).__TAURI_INTERNALS__ as TauriInternals;
++}
++
++/**
++ * Connector on when built with VITE_CONNECTOR=tauri, or whenever running
++ * inside a Tauri window (detection needs no build flag under Tauri).
++ */
++export function isConnectorEnabled(): boolean {
++  try {
++    if(((import.meta as any).env as {VITE_CONNECTOR?: string} | undefined)?.VITE_CONNECTOR === 'tauri') {
++      return true;
++    }
++  } catch(err) {
++    // import.meta.env absent (non-Vite contexts): fall through to detection
++  }
++
++  return isTauri();
++}
++
++/**
++ * One TL call. Under Tauri: invoke("tl_invoke", {method, params}); the Rust
++ * side resolves TL-shaped JSON or rejects with {code, type, message}, which
++ * ApiManager.invokeApi surfaces verbatim (CONNECTOR-SEAM.md §2). In the
++ * browser: the mock below, batch-1 methods only.
++ *
++ * NOTE: params are passed as JSON unchanged. No batch-1 method carries a
++ * bytes field; when upload/token methods land, Uint8Array fields need the
++ * {__b64} encoding from CONNECTOR-SEAM.md §10.3 here, not a generic walk.
++ */
++export async function invokeTl<T = any>(method: string, params: Record<string, any> = {}): Promise<T> {
++  const internals = tauriInternals();
++  if(internals) {
++    return internals.invoke<T>('tl_invoke', {method, params: params ?? {}});
++  }
++
++  return mockInvokeTl(method, params ?? {}) as Promise<T>;
++}
++
++/**
++ * Subscribe to synthesized TL Updates pushed by Rust as Tauri event
++ * "tl-update" (payload = one TL Updates object). Returns an unsubscribe.
++ *
++ * Browser mock: no-op. There is no push channel in the browser; mock
++ * sendMessage returns its Updates envelope directly from the call instead.
++ * A failed listen degrades to no pushes - the invoke path is unaffected.
++ */
++export function onTlUpdate(handler: TlUpdateHandler): () => void {
++  if(!isTauri()) {
++    return () => {};
++  }
++
++  let unlisten: (() => void) | undefined;
++  let cancelled = false;
++
++  (async() => {
++    try {
++      unlisten = await listenTlUpdate(handler);
++    } catch(err) {
++      unlisten = undefined;
++    }
++
++    if(cancelled) {
++      unlisten?.();
++    }
++  })();
++
++  return () => {
++    cancelled = true;
++    unlisten?.();
++  };
++}
++
++function unwrapTlUpdate(event: any): any {
++  // Tauri event handlers receive {event, payload, id}; a global-tauri listen
++  // call may also hand the handler the bare payload. Accept both.
++  return event && typeof event === 'object' && 'payload' in event ? event.payload : event;
++}
++
++async function listenTlUpdate(handler: TlUpdateHandler): Promise<() => void> {
++  const wrapped = (event: any) => handler(unwrapTlUpdate(event));
++
++  // 1) Global Tauri object, when withGlobalTauri is on: __TAURI__.event.listen
++  const globalTauri = (globalThis as any).__TAURI__ as TauriGlobal | undefined;
++  if(globalTauri?.event?.listen) {
++    return globalTauri.event.listen('tl-update', wrapped);
++  }
++
++  // 2) Raw internals (the default): ask the event plugin to listen, with the
++  //    callback registered through transformCallback like @tauri-apps/api does.
++  const internals = tauriInternals();
++  if(!internals?.transformCallback) {
++    throw new Error('[connector] Tauri event listen unavailable: no __TAURI_INTERNALS__.transformCallback');
++  }
++
++  const handlerId = internals.transformCallback(wrapped);
++  const eventId = await internals.invoke<number>('plugin:event|listen', {
++    event: 'tl-update',
++    target: {kind: 'any'},
++    handler: handlerId
++  });
++
++  return () => {
++    internals.invoke('plugin:event|unlisten', {event: 'tl-update', eventId}).catch(() => {});
++  };
++}
++
++/* ------------------------------------------------------------------ *
++ * Browser mock (batch 1 only, clearly labelled, not real data).
++ * ------------------------------------------------------------------ */
++
++const MOCK_LABEL = '[connector-mock]';
++
++const SELF_ID = '77001';
++const PEER_IDS = ['77002', '77003'] as const;
++
++let mockWarned = false;
++
++function mockUser(id: string, firstName: string, lastName: string, username: string, phone: string, self = false): any {
++  return {
++    _: 'user',
++    id,
++    access_hash: 'mock-access-hash-' + id,
++    first_name: firstName,
++    last_name: lastName,
++    username,
++    phone,
++    photo: {
++      _: 'userProfilePhoto',
++      photo_id: '0',
++      pFlags: {}
++    },
++    status: {
++      _: self ? 'userStatusOnline' : 'userStatusOffline',
++      ...(self ? {} : {was_online: mockNow() - 3600})
++    },
++    pFlags: {
++      ...(self ? {self: true} : {contact: true}),
++      mutual_contact: true
++    }
++  };
++}
++
++function mockSelf(): any {
++  return mockUser(SELF_ID, 'Mock', 'Owner', 'mock_owner', '15550000001', true);
++}
++
++function mockPeer(userId: string): any {
++  return userId === PEER_IDS[0]
++    ? mockUser(userId, 'Alice', 'Mock', 'alice_mock', '15550000002')
++    : mockUser(userId, 'Bob', 'Mock', 'bob_mock', '15550000003');
++}
++
++function mockNow(): number {
++  return Math.floor(Date.now() / 1000);
++}
++
++type MockMessage = any;
++
++function mockMessage(id: number, peerId: string, fromId: string, text: string, date: number, out = false): MockMessage {
++  return {
++    _: 'message',
++    id,
++    peer_id: {_: 'peerUser', user_id: peerId},
++    from_id: {_: 'peerUser', user_id: fromId},
++    date,
++    message: text,
++    pFlags: {
++      ...(out ? {out: true} : {}),
++      read: true
++    },
++    fwd_from: undefined,
++    reply_to: undefined,
++    media: undefined,
++    entities: undefined,
++    replies: undefined,
++    views: undefined,
++    ttl_period: undefined
++  };
++}
++
++// * stub store: two dialogs, a few messages each. Ids are per-peer, ascending.
++const mockHistory: Record<string, MockMessage[]> = {
++  [PEER_IDS[0]]: [
++    mockMessage(1, PEER_IDS[0], PEER_IDS[0], 'Mock: hi from Alice (browser-preview stub data, not real Telegram)', mockNow() - 7200),
++    mockMessage(2, PEER_IDS[0], SELF_ID, 'Mock: hello Alice', mockNow() - 7100, true),
++    mockMessage(3, PEER_IDS[0], PEER_IDS[0], 'Mock: this is stub history for the connector smoke', mockNow() - 3600)
++  ],
++  [PEER_IDS[1]]: [
++    mockMessage(1, PEER_IDS[1], PEER_IDS[1], 'Mock: Bob stub message', mockNow() - 86400),
++    mockMessage(2, PEER_IDS[1], SELF_ID, 'Mock: hi Bob', mockNow() - 86000, true)
++  ]
++};
++
++let mockPts = 100;
++const mockNextId: Record<string, number> = {
++  [PEER_IDS[0]]: 4,
++  [PEER_IDS[1]]: 3
++};
++
++// * random_id dedupe: a retried send (invokeApi 500-retry) returns the same envelope
++const mockSentByRandomId = new Map<string, any>();
++
++function mockPeerIdFromInput(peer: any): string {
++  if(!peer || typeof peer !== 'object') {
++    return PEER_IDS[0];
++  }
++
++  switch(peer._) {
++    case 'inputPeerUser':
++      return String(peer.user_id);
++    case 'inputPeerSelf':
++    case 'inputUserSelf':
++      return SELF_ID;
++    case 'inputPeerChat':
++      return String(peer.chat_id);
++    case 'inputPeerChannel':
++      return String(peer.channel_id);
++    case 'peerUser':
++      return String(peer.user_id);
++    default:
++      return PEER_IDS[0];
++  }
++}
++
++function mockUsersForPeer(peerId: string): any[] {
++  if(peerId === SELF_ID) {
++    return [mockSelf()];
++  }
++
++  return [mockSelf(), mockPeer(peerId)];
++}
++
++function mockDialogs(): any {
++  const dialogs = PEER_IDS.map((peerId) => {
++    const history = mockHistory[peerId] ?? [];
++    const top = history[history.length - 1];
++    return {
++      _: 'dialog',
++      peer: {_: 'peerUser', user_id: peerId},
++      top_message: top?.id ?? 0,
++      read_inbox_max_id: top?.id ?? 0,
++      read_outbox_max_id: top?.id ?? 0,
++      unread_count: 0,
++      unread_mentions_count: 0,
++      pFlags: {}
++    };
++  });
++
++  return {
++    _: 'messages.dialogs',
++    dialogs,
++    messages: PEER_IDS.map((peerId) => mockHistory[peerId][mockHistory[peerId].length - 1]).filter(Boolean),
++    chats: [],
++    users: [mockSelf(), ...PEER_IDS.map(mockPeer)]
++  };
++}
++
++async function mockInvokeTl(method: string, params: Record<string, any>): Promise<any> {
++  if(!mockWarned) {
++    mockWarned = true;
++    console.warn(MOCK_LABEL, 'browser mock bridge active - stub data only, not real Telegram. Methods:', method);
++  }
++
++  switch(method) {
++    case 'auth.sendCode':
++      return {
++        _: 'auth.sentCode',
++        type: {_: 'auth.sentCodeTypeSms', length: 5},
++        phone_code_hash: 'mock-phone-code-hash',
++        phone_number: params.phone_number,
++        timeout: 120
++      };
++
++    case 'auth.signIn': {
++      if(!params.phone_code) {
++        throw mockError(400, 'PHONE_CODE_INVALID', 'Mock sign-in requires a non-empty code');
++      }
++
++      // * mock accepts any code (the Svelte spike used 12345; the browser
++      // * preview smoke may enter anything) - clearly stub behaviour.
++      return {
++        _: 'auth.authorization',
++        pFlags: {},
++        user: mockSelf()
++      };
++    }
++
++    case 'account.getPassword':
++      // * no 2FA in the mock: has_password stays unset so Web K never enters
++      // * the SRP checkPassword path (not a batch-1 method).
++      return {
++        _: 'account.password',
++        pFlags: {},
++        new_algo: {_: 'passwordKdfAlgoUnknown'},
++        new_secure_algo: {_: 'securePasswordKdfAlgoUnknown'},
++        secure_random: new Uint8Array(32)
++      };
++
++    case 'users.getUsers': {
++      const ids: any[] = Array.isArray(params.id) ? params.id : [];
++      const users: any[] = [];
++      for(const input of ids) {
++        const peerId = mockPeerIdFromInput(input);
++        if(input?._ === 'inputUserEmpty') {
++          continue;
++        }
++
++        users.push(peerId === SELF_ID ? mockSelf() : mockPeer(peerId));
++      }
++
++      return users;
++    }
++
++    case 'messages.getDialogs':
++      return mockDialogs();
++
++    case 'messages.getHistory': {
++      const peerId = mockPeerIdFromInput(params.peer);
++      const all = mockHistory[peerId] ?? [];
++      const offsetId = Number(params.offset_id) || 0;
++      const limit = Number(params.limit) || all.length || 20;
++      // * TL returns newest first; page ends strictly below offset_id.
++      const page = [...all].reverse().filter((m) => !offsetId || m.id < offsetId).slice(0, limit);
++      return {
++        _: 'messages.messages',
++        messages: page,
++        topics: [],
++        chats: [],
++        users: mockUsersForPeer(peerId),
++        pts: mockPts,
++        pts_count: 0
++      };
++    }
++
++    case 'messages.sendMessage': {
++      const peerId = mockPeerIdFromInput(params.peer);
++      const randomId = params.random_id != null ? String(params.random_id) : '';
++      const dedupeKey = peerId + ':' + randomId;
++      if(randomId && mockSentByRandomId.has(dedupeKey)) {
++        return mockSentByRandomId.get(dedupeKey);
++      }
++
++      const history = mockHistory[peerId] ??= [];
++      const id = mockNextId[peerId] = (mockNextId[peerId] ?? history.length + 1);
++      mockNextId[peerId] = id + 1;
++      const message = mockMessage(id, peerId, SELF_ID, String(params.message ?? ''), mockNow(), true);
++      if(Array.isArray(params.entities) && params.entities.length) {
++        message.entities = params.entities;
++      }
++
++      history.push(message);
++      mockPts += 1;
++      const envelope: any = {
++        _: 'updates',
++        updates: [{
++          _: 'updateNewMessage',
++          message,
++          pts: mockPts,
++          pts_count: 1
++        }],
++        users: mockUsersForPeer(peerId),
++        chats: [],
++        date: mockNow(),
++        seq: mockPts
++      };
++
++      if(randomId) {
++        mockSentByRandomId.set(dedupeKey, envelope);
++      }
++
++      return envelope;
++    }
++
++    case 'messages.readHistory':
++      mockPts += 1;
++      return {
++        _: 'affectedMessages',
++        pts: mockPts,
++        pts_count: 0
++      };
++
++    default:
++      // * never 401/303/420/500 shapes: those trigger retry/DC branches in
++      // * invokeApi and would loop (CONNECTOR-SEAM.md §2, §10.3).
++      throw mockError(400, 'METHOD_UNSUPPORTED', MOCK_LABEL + ' method not implemented in browser mock: ' + method);
++  }
++}
++
++function mockError(code: number, type: string, message: string): any {
++  // * ApiError-shaped plain object ({code, type, message}), same shape the
++  // * Rust side raises and invokeApi expects.
++  return {code, type, message};
++}
+diff --git a/src/lib/connectors/tauriNetworker.ts b/src/lib/connectors/tauriNetworker.ts
+new file mode 100644
+index 00000000..5a138167
+--- /dev/null
++++ b/src/lib/connectors/tauriNetworker.ts
+@@ -0,0 +1,186 @@
++
++/*
++ * [connector] Fake networker for the Web K fork (connector branch only).
++ *
++ * Stands in for MTPNetworker at the one place ApiManager touches transport:
++ * cachedNetworker.wrapApiCall(method, params, options)
++ * (apiManager.ts invokeApi) plus attachPromise. Every call delegates to the
++ * Tauri bridge (tl_invoke); there is no auth key, transport or DC selection.
++ *
++ * Surface implemented is exactly what ApiManager reaches on the object
++ * getNetworker returns, verified against apiManager.ts:
++ *   wrapApiCall (:1083), attachPromise (:1239), isStopped (:1022,
++ *   MOUNT_CLASS_TO debug logger), dcId / isFileNetworker / onDrain /
++ *   setDrainTimeout (setOnDrainIfNeeded :976-994, reached via setBaseDcId
++ *   :379 on the returned networker), transport (changeNetworkerTransport
++ *   :959-964 and premium_toggle :208 read it on pooled networkers),
++ *   changeTransport (:964), destroy (:971, :882 helper path), getMemoryStats
++ *   (:256, pooled iteration). Everything else on MTPNetworker is absent on
++ *   purpose: wrapMtpCall/wrapMtpMessage throw a clear connector error rather
++ *   than silently pretending to speak MTProto.
++ *
++ * Standalone by design (no webk imports) so it typechecks on its own and is
++ * safe in whichever realm the connector runs managers in.
++ */
++
++import {invokeTl, onTlUpdate} from './tauriBridge';
++
++export {isConnectorEnabled, isTauri} from './tauriBridge';
++
++export interface TauriNetworkerOptions {
++  dcId?: number;
++  updatesProcessor?: ((obj: any) => void) | null;
++}
++
++// * options ApiManager passes to wrapApiCall (InvokeApiOptions). Only the
++// * fields the fake itself reads are named; the rest (dcId, file transfer,
++// * renew callbacks, flood budgets...) are ApiManager's own retry machinery
++// * and never reach Rust: tl_invoke takes exactly {method, params}.
++export interface WrapApiCallOptions {
++  dcId?: number;
++  [key: string]: unknown;
++}
++
++const DEFAULT_DC_ID = 2; // * mirrors App.baseDcId (authKeyFingerprint.ts)
++
++export class TauriNetworker {
++  public dcId: number;
++  public isFileNetworker = false;
++  public connectionInited = false;
++  public transport: any = undefined;
++  public onDrain: (() => void) | undefined = undefined;
++  public activeRequests = 0;
++  public isOnline = true;
++
++  public updatesProcessor: ((obj: any) => void) | null = null;
++
++  private unsubscribeUpdates: (() => void) | undefined;
++
++  constructor(options: TauriNetworkerOptions = {}) {
++    this.dcId = options.dcId ?? DEFAULT_DC_ID;
++    if(options.updatesProcessor) {
++      this.updatesProcessor = options.updatesProcessor;
++    }
++
++    // * Rust pushes synthesized Updates as Tauri event "tl-update"; land them
++    // * in the same sink, exactly where MTPNetworker default-case messages land.
++    // * Browser mock: no-op subscription (sendMessage returns its envelope).
++    this.unsubscribeUpdates = onTlUpdate((updates) => {
++      this.pushUpdates(updates);
++    });
++  }
++
++  /** Store the updates sink (wired by ApiManager.getNetworker to the factory sink). */
++  public setUpdatesProcessor(callback: ((obj: any) => void) | null): void {
++    this.updatesProcessor = callback;
++  }
++
++  /** Entry point for the bridge: deliver one synthesized TL Updates object. */
++  public pushUpdates(updates: any): void {
++    this.updatesProcessor?.(updates);
++  }
++
++  /**
++   * The whole transport act: delegate to Rust tl_invoke and resolve with its
++   * TL-shaped JSON result. Rejections ({code, type, message}) propagate
++   * verbatim into invokeApi's existing retry/error wrapper unchanged.
++   */
++  public wrapApiCall(method: string, params: any = {}, _options: WrapApiCallOptions = {}): Promise<any> {
++    return invokeTl(method, params ?? {}).then((result) => {
++      this.connectionInited = true;
++      return result;
++    });
++  }
++
++  /**
++   * ApiManager hands over its deferred so the real networker can track the
++   * in-flight count and connection status. The fake only mirrors the count:
++   * the promise already settles via wrapApiCall above.
++   */
++  public attachPromise(promise: Promise<any>, _message?: any): void {
++    ++this.activeRequests;
++    promise.then(() => {
++      --this.activeRequests;
++      this.setDrainTimeout();
++    }, () => {
++      --this.activeRequests;
++      this.setDrainTimeout();
++    });
++  }
++
++  public isStopped(): boolean {
++    return false;
++  }
++
++  public getMemoryStats(): {
++    sentMessages: number;
++    sentMessageBodyBytes: number;
++    pendingMessages: number;
++    pendingAcks: number;
++    sentResendReq: number;
++    lastServerMessages: number;
++  } {
++    return {
++      sentMessages: 0,
++      sentMessageBodyBytes: 0,
++      pendingMessages: 0,
++      pendingAcks: 0,
++      sentResendReq: 0,
++      lastServerMessages: 0
++    };
++  }
++
++  // * no-ops by design: the singleton fake has no transport to swap, drain or
++  // * destroy. setDrainTimeout never firing onDrain is intentional - a drained
++  // * (destroyed) connector networker would break every later invokeApi.
++  public changeTransport(_transport?: any): void {}
++
++  public destroy(): void {}
++
++  public setDrainTimeout(): void {}
++
++  /** Raw MTProto entry points are not part of the connector surface: fail loud. */
++  public wrapMtpCall(): never {
++    throw new Error('[connector] wrapMtpCall is not available on the Tauri fake networker; use wrapApiCall (tl_invoke)');
++  }
++
++  public wrapMtpMessage(): never {
++    throw new Error('[connector] wrapMtpMessage is not available on the Tauri fake networker; use wrapApiCall (tl_invoke)');
++  }
++
++  /** Detach the bridge updates listener. Not called by ApiManager on the singleton. */
++  public dispose(): void {
++    this.unsubscribeUpdates?.();
++    this.unsubscribeUpdates = undefined;
++  }
++}
++
++let singleton: TauriNetworker | undefined;
++
++/**
++ * The one fake networker (CONNECTOR-SEAM.md §10.1): DC and transport are
++ * meaningless behind tl_invoke, so ApiManager always gets this instance.
++ * MVP limit: one instance for all account slots - updates for slot N land in
++ * whichever sink was wired last. Per-slot fakes are a follow-up if multi-
++ * account connector use matters.
++ */
++export function getTauriNetworker(options: TauriNetworkerOptions = {}): TauriNetworker {
++  if(!singleton) {
++    singleton = new TauriNetworker(options);
++  } else if(options.dcId != null) {
++    singleton.dcId = options.dcId;
++  }
++
++  if(options.updatesProcessor) {
++    singleton.setUpdatesProcessor(options.updatesProcessor);
++  }
++
++  return singleton;
++}
++
++/** Fresh instance, for tests/smoke that must not share the singleton. */
++export function createTauriNetworker(options: TauriNetworkerOptions = {}): TauriNetworker {
++  return new TauriNetworker(options);
++}
++
++export default TauriNetworker;
+-- 
+2.43.0
+
+
+From 0b1a7e108cfe126ca6d073f29c3cb55ddebc596d Mon Sep 17 00:00:00 2001
+From: telegram-rust-desktop <dev@local>
+Date: Fri, 11 Dec 2026 02:53:01 +0100
+Subject: [PATCH 2/2] connector: mock notify_settings +
+ getState/contacts/contentSettings stubs (C4)
+
+---
+ src/lib/connectors/tauriBridge.ts | 50 +++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 3 deletions(-)
+
+diff --git a/src/lib/connectors/tauriBridge.ts b/src/lib/connectors/tauriBridge.ts
+index 402ba4a5..bed009d2 100644
+--- a/src/lib/connectors/tauriBridge.ts
++++ b/src/lib/connectors/tauriBridge.ts
+@@ -12,8 +12,10 @@
+  * (window.__TAURI_INTERNALS__ exists only there).
+  *
+  * Outside Tauri (plain browser preview) a clearly-labelled in-memory mock
+- * implements the 8 batch-1 methods so the login -> dialogs -> history ->
+- * send smoke can run with no backend. The mock is NOT real Telegram data.
++ * implements the 8 batch-1 methods plus the C4 updates.getState /
++ * contacts.getContacts / account.getContentSettings shapes so the login ->
++ * dialogs -> history -> send smoke can run with no backend. The mock is
++ * NOT real Telegram data.
+  */
+ 
+ type TauriInternals = {
+@@ -232,7 +234,10 @@ const mockHistory: Record<string, MockMessage[]> = {
+   ]
+ };
+ 
+-let mockPts = 100;
++// * pts/seq counter shared by messages.getHistory, the sendMessage/readHistory
++// * envelopes and updates.getState: starts at 1 (so the first getState pts/seq is
++// * non-zero, as apiUpdatesManager requires) and increments on sendMessage.
++let mockPts = 1;
+ const mockNextId: Record<string, number> = {
+   [PEER_IDS[0]]: 4,
+   [PEER_IDS[1]]: 3
+@@ -283,6 +288,10 @@ function mockDialogs(): any {
+       read_outbox_max_id: top?.id ?? 0,
+       unread_count: 0,
+       unread_mentions_count: 0,
++      // * identical to the Rust builders::notify_settings_for_dialog output for an
++      // * unmuted dialog (src-tauri/src/connector/builders.rs:224); Web K reads
++      // * notify_settings.mute_until on every dialog (appNotificationsManager).
++      notify_settings: {_: 'peerNotifySettings', show_previews: true, silent: false, mute_until: 0},
+       pFlags: {}
+     };
+   });
+@@ -337,6 +346,16 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+         secure_random: new Uint8Array(32)
+       };
+ 
++    case 'account.getContentSettings':
++      // * TL account.contentSettings (webk/src/layer.d.ts:10537): pFlags is
++      // * required and reads as {} for both flags off - appPrivacyManager and
++      // * helpers/restrictions read pFlags.sensitive_enabled /
++      // * sensitive_can_change, so pFlags must always be present.
++      return {
++        _: 'account.contentSettings',
++        pFlags: {}
++      };
++
+     case 'users.getUsers': {
+       const ids: any[] = Array.isArray(params.id) ? params.id : [];
+       const users: any[] = [];
+@@ -420,6 +439,31 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+         pts_count: 0
+       };
+ 
++    case 'updates.getState':
++      // * TL updates.state (webk/src/layer.d.ts:4234): pts/qts/date/seq/
++      // * unread_count, all numbers. pts/seq are the mockPts counter above
++      // * (starts at 1, incremented by sendMessage/readHistory); the mock
++      // * dialogs are all read, so unread_count is 0.
++      return {
++        _: 'updates.state',
++        pts: mockPts,
++        qts: 0,
++        date: mockNow(),
++        seq: mockPts,
++        unread_count: 0
++      };
++
++    case 'contacts.getContacts':
++      // * TL contacts.contacts (webk/src/layer.d.ts:2629): empty result -
++      // * appUsersManager.fillContacts iterates contacts/users and reads
++      // * saved_count, so all three fields must be present.
++      return {
++        _: 'contacts.contacts',
++        contacts: [],
++        saved_count: 0,
++        users: []
++      };
++
+     default:
+       // * never 401/303/420/500 shapes: those trigger retry/DC branches in
+       // * invokeApi and would loop (CONNECTOR-SEAM.md §2, §10.3).
+-- 
+2.43.0
+
