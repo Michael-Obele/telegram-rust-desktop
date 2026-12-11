@@ -15,10 +15,13 @@
     "min_id": 0,
     "hash": 0
   },
-  "expect_tag": "messages.messages",
+  "expect_tag": "messages.messagesSlice",
   "expect_keys": [
     "_",
+    "pFlags",
+    "count",
     "messages",
+    "topics",
     "chats",
     "users"
   ]

@@ -6,14 +6,10 @@
     "phone_code_hash": "fixture-hash",
     "phone_code": "12345"
   },
-  "expect_tag": null,
+  "expect_tag": "auth.authorization",
   "expect_keys": [
-    "error_code",
-    "error_message",
-    "code",
-    "type",
-    "message"
-  ],
-  "expect_error_code": 401,
-  "expect_error_type": "SESSION_PASSWORD_NEEDED"
+    "_",
+    "pFlags",
+    "user"
+  ]
 }

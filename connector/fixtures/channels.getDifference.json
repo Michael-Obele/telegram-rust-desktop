@@ -1,0 +1,26 @@
+{
+  "method": "channels.getDifference",
+  "setup": "ready",
+  "request": {
+    "channel": {
+      "_": "inputChannel",
+      "channel_id": 1271737492,
+      "access_hash": 1282859170
+    },
+    "filter": {
+      "_": "channelMessagesFilterEmpty"
+    },
+    "pts": 0,
+    "limit": 1000
+  },
+  "expect_tag": "updates.channelDifference",
+  "expect_keys": [
+    "_",
+    "pFlags",
+    "pts",
+    "new_messages",
+    "other_updates",
+    "chats",
+    "users"
+  ]
+}

@@ -15,6 +15,10 @@
 //! messages.getRecentReactions, users.getFullUser,
 //! channels.getFullChannel, messages.getFullChat,
 //! messages.getPeerSettings (the dialog-open awaited set).
+//! Forge fix adds 4 (24 total): auth.checkPassword,
+//! updates.getDifference, updates.getChannelDifference and its
+//! channels.getDifference alias (Web K invokes the updates.* name,
+//! apiUpdatesManager.ts:543; the channels.* row is the spec shorthand).
 //!
 //! Error shape (picked, see RpcError): a rejected tl_invoke serialises as
 //! {error_code, error_message, code, type, message}. error_code/error_message
@@ -28,9 +32,10 @@
 //! 303 (invokeApi would migrate DC), another-DC 401 (authorisation export /
 //! import round-trip), 420 (flood pause + retry) or 500 (backoff retry):
 //! those codes trigger retry/DC branches in invokeApi and would loop against
-//! a stub. The one deliberate non-400 in batch 1 is auth.signIn returning
-//! 401 SESSION_PASSWORD_NEEDED after a correct code, which is the real TL
-//! signal that routes Web K to its password card.
+//! a stub. The one deliberate non-400 is auth.signIn on a NON-mock engine
+//! returning 401 SESSION_PASSWORD_NEEDED after a correct code (the real
+//! TL signal that routes Web K to its password card); on the mock engine
+//! a correct code returns auth.authorization directly (forge spec).
 
 pub mod builders;
 pub mod handlers;
@@ -57,11 +62,19 @@ pub struct RpcError {
     pub message: String,
 }
 
+/// Truncate an error echo to 64 chars (forge spec): error details may
+/// carry engine/input echoes, and the wire message must stay bounded.
+/// Char-based so UTF-8 is never split; the leading TL token (the part
+/// Web K branches on) is far shorter than the bound.
+fn trunc64(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
 impl RpcError {
     pub fn new(code: u32, message: impl Into<String>) -> Self {
         Self {
             code,
-            message: message.into(),
+            message: trunc64(&message.into()),
         }
     }
 
@@ -116,7 +129,11 @@ pub(crate) fn map_engine_error(err: EngineError, token_override: Option<&str>) -
         "invalid_input" => {
             RpcError::bad_request_detail(token_override.unwrap_or("INVALID_PARAMS"), detail)
         }
-        "keychain_unavailable" => RpcError::bad_request_detail("KEYCHAIN_UNAVAILABLE", detail),
+        // Forge spec: never echo the engine detail here (it can carry
+        // store paths); the message is the fixed generic string.
+        "keychain_unavailable" => {
+            RpcError::bad_request_detail("KEYCHAIN_UNAVAILABLE", "keychain unavailable")
+        }
         "not_ready" => RpcError::bad_request_detail("AUTH_NOT_READY", detail),
         _ => RpcError::bad_request_detail(token_override.unwrap_or("INVALID_PARAMS"), detail),
     }
@@ -130,6 +147,7 @@ pub type Handler = fn(&dyn Engine, &serde_json::Value) -> Result<serde_json::Val
 pub static REGISTRY: &[(&str, Handler)] = &[
     ("auth.sendCode", handlers::auth_send_code),
     ("auth.signIn", handlers::auth_sign_in),
+    ("auth.checkPassword", handlers::auth_check_password),
     ("account.getPassword", handlers::account_get_password),
     ("messages.getDialogs", handlers::messages_get_dialogs),
     ("messages.getHistory", handlers::messages_get_history),
@@ -137,6 +155,15 @@ pub static REGISTRY: &[(&str, Handler)] = &[
     ("users.getUsers", handlers::users_get_users),
     ("messages.readHistory", handlers::messages_read_history),
     ("updates.getState", handlers::updates_get_state),
+    ("updates.getDifference", handlers::updates_get_difference),
+    (
+        "updates.getChannelDifference",
+        handlers::updates_get_channel_difference,
+    ),
+    (
+        "channels.getDifference",
+        handlers::updates_get_channel_difference,
+    ),
     ("contacts.getContacts", handlers::contacts_get_contacts),
     (
         "account.getContentSettings",
@@ -191,27 +218,47 @@ pub fn dispatch(
     ))
 }
 
-/// Connector-wide monotonic sequence for synthesized Updates envelopes and
-/// affectedMessages pts. Batch 1: one global counter starting at 1 (first
-/// next_seq() returns 1), shared by sendMessage pts/seq and readHistory pts.
-/// C4 (updates synthesizer) replaces this with per-account pts/seq queues
-/// backing updates.getState/getDifference; the counter contract (monotonic,
-/// gap-free within this process) is what batch 1 pins.
-static UPDATES_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Connector pts and seq counters (forge spec: SEPARATE counters).
+/// pts advances on sendMessage and readHistory (affectedMessages) and is
+/// bumped to a getDifference request pts ahead of it; seq advances only
+/// on sendMessage (the Updates envelope seq). Both start at 0, so the
+/// first bump returns 1. apiUpdatesManager tracks them independently
+/// (pts gaps park updates for getDifference, seq gaps likewise), so
+/// sharing one counter would corrupt both sequences.
+static PTS: AtomicU64 = AtomicU64::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn next_seq() -> u64 {
-    UPDATES_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+/// sendMessage: pts += 1 and seq += 1, returning (pts, seq).
+pub(crate) fn bump_pts_and_seq() -> (u64, u64) {
+    let pts = PTS.fetch_add(1, Ordering::SeqCst) + 1;
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    (pts, seq)
 }
 
-/// Current connector seq without consuming one (updates.getState pts/seq).
-/// 0 before the first sendMessage/readHistory in this process.
+/// readHistory/affectedMessages: pts += 1 only, seq untouched.
+pub(crate) fn bump_pts() -> u64 {
+    PTS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub(crate) fn current_pts() -> u64 {
+    PTS.load(Ordering::SeqCst)
+}
+
 pub(crate) fn current_seq() -> u64 {
-    UPDATES_SEQ.load(Ordering::SeqCst)
+    SEQ.load(Ordering::SeqCst)
+}
+
+/// getDifference intermediate state: pts = max(req, current), with the
+/// counter bumped to req when req is ahead (never moves backwards).
+pub(crate) fn bump_pts_to_at_least(req: u64) -> u64 {
+    let prev = PTS.fetch_max(req, Ordering::SeqCst);
+    prev.max(req)
 }
 
 #[cfg(test)]
 pub(crate) fn reset_seq_for_tests() {
-    UPDATES_SEQ.store(0, Ordering::SeqCst);
+    PTS.store(0, Ordering::SeqCst);
+    SEQ.store(0, Ordering::SeqCst);
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 From 2e8522f75e0a9159d85e2be57d5593da59a5241d Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 02:43:19 +0100
-Subject: [PATCH 1/2] connector: fake networker + tauri bridge + 2 touchpoints
+Subject: [PATCH 1/4] connector: fake networker + tauri bridge + 2 touchpoints
  (C3)
 
 ---
@@ -708,7 +708,7 @@ index 00000000..5a138167
 From 0b1a7e108cfe126ca6d073f29c3cb55ddebc596d Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 02:53:01 +0100
-Subject: [PATCH 2/2] connector: mock notify_settings +
+Subject: [PATCH 2/4] connector: mock notify_settings +
  getState/contacts/contentSettings stubs (C4)
 
 ---
@@ -804,6 +804,842 @@ index 402ba4a5..bed009d2 100644
      default:
        // * never 401/303/420/500 shapes: those trigger retry/DC branches in
        // * invokeApi and would loop (CONNECTOR-SEAM.md §2, §10.3).
+-- 
+2.43.0
+
+
+From b4a242a5351680d2eb5dec02cee0b3c8f68989f8 Mon Sep 17 00:00:00 2001
+From: telegram-rust-desktop <dev@local>
+Date: Fri, 11 Dec 2026 03:10:00 +0100
+Subject: [PATCH 3/4] connector: open-chat method batch + connection state (C4)
+
+---
+ src/lib/appManagers/apiManager.ts    |   2 +-
+ src/lib/connectors/tauriBridge.ts    | 188 ++++++++++++++++++++++++++-
+ src/lib/connectors/tauriNetworker.ts |  87 ++++++++++++-
+ 3 files changed, 273 insertions(+), 4 deletions(-)
+
+diff --git a/src/lib/appManagers/apiManager.ts b/src/lib/appManagers/apiManager.ts
+index 6bd2882b..cc05b320 100644
+--- a/src/lib/appManagers/apiManager.ts
++++ b/src/lib/appManagers/apiManager.ts
+@@ -649,7 +649,7 @@ export class ApiManager extends ApiManagerMethods {
+     // * Synthesized updates land in the same factory sink real transport feeds (setUpdatesProcessor below),
+     // * read dynamically so a sink registered after this call still receives them. Disabled: unchanged below.
+     if(isConnectorEnabled()) {
+-      const networker = getTauriNetworker({dcId});
++      const networker = getTauriNetworker({dcId, onConnectionStatus: (status) => this.rootScope.dispatchEvent('connection_status_change', status)});
+       networker.setUpdatesProcessor((obj) => this.networkerFactory.updatesProcessor?.(obj));
+       return Promise.resolve(networker as unknown as MTPNetworker);
+     }
+diff --git a/src/lib/connectors/tauriBridge.ts b/src/lib/connectors/tauriBridge.ts
+index bed009d2..3cfea61f 100644
+--- a/src/lib/connectors/tauriBridge.ts
++++ b/src/lib/connectors/tauriBridge.ts
+@@ -13,7 +13,11 @@
+  *
+  * Outside Tauri (plain browser preview) a clearly-labelled in-memory mock
+  * implements the 8 batch-1 methods plus the C4 updates.getState /
+- * contacts.getContacts / account.getContentSettings shapes so the login ->
++ * contacts.getContacts / account.getContentSettings shapes and the
++ * C4-open dialog-open set (help.getConfig/getAppConfig,
++ * messages.getAvailableReactions/getTopReactions/getRecentReactions,
++ * users.getFullUser, channels.getFullChannel, messages.getFullChat,
++ * messages.getPeerSettings) so the login ->
+  * dialogs -> history -> send smoke can run with no backend. The mock is
+  * NOT real Telegram data.
+  */
+@@ -464,6 +468,188 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+         users: []
+       };
+ 
++    case 'help.getConfig':
++      // * TL config (webk/src/layer.d.ts:4463): every required field, same
++      // * values as Rust handlers::help_get_config. Web K awaits getConfig
++      // * for message_length_max / forwarded_count_max / edit_time_limit.
++      return {
++        _: 'config',
++        pFlags: {},
++        date: mockNow(),
++        expires: mockNow() + 86400,
++        test_mode: false,
++        this_dc: 2,
++        dc_options: [{_: 'dcOption', pFlags: {}, id: 2, ip_address: '127.0.0.1', port: 443}],
++        dc_txt_domain_name: '',
++        chat_size_max: 100,
++        megagroup_size_max: 200000,
++        forwarded_count_max: 100,
++        online_update_period_ms: 30000,
++        offline_blur_timeout_ms: 5000,
++        offline_idle_timeout_ms: 30000,
++        online_cloud_timeout_ms: 600000,
++        notify_cloud_delay_ms: 1000,
++        notify_default_delay_ms: 1000,
++        push_chat_period_ms: 1000,
++        push_chat_limit: 5,
++        edit_time_limit: 172800,
++        revoke_time_limit: 2147483647,
++        revoke_pm_time_limit: 2147483647,
++        rating_e_decay: 2419200,
++        stickers_recent_limit: 200,
++        channels_read_media_period: 30,
++        call_receive_timeout_ms: 20000,
++        call_ring_timeout_ms: 90000,
++        call_connect_timeout_ms: 30000,
++        call_packet_timeout_ms: 10000,
++        me_url_prefix: 'https://t.me/',
++        caption_length_max: 1024,
++        message_length_max: 4096,
++        webfile_dc_id: 2,
++        suggested_lang_code: 'en',
++        lang_pack_version: 1,
++        base_lang_pack_version: 1,
++        reactions_default: {_: 'reactionEmoji', emoticon: '👍'}
++      };
++
++    case 'help.getAppConfig':
++      // * TL help.appConfig (webk/src/layer.d.ts:13091): hash + config.
++      // * TRACED dialog-open blocker: ChatInput.finishPeerChange awaits
++      // * apiManagerProxy.getAppConfig() in its Promise.all, feeding
++      // * Chat.prepareFinishPeerChange -> ChatBubbles.setPeer -> tab switch.
++      return {
++        _: 'help.appConfig',
++        hash: 1,
++        config: {
++          hash: 1,
++          premium_purchase_blocked: false,
++          chatlists_joined_limit_default: 5,
++          chatlists_joined_limit_premium: 5,
++          chatlist_invites_limit_default: 100,
++          chatlist_invites_limit_premium: 500,
++          chatlist_update_period: 300
++        }
++      };
++
++    case 'messages.getAvailableReactions':
++      // * TL messages.availableReactions (layer.d.ts:11977). AvailableReaction
++      // * needs seven Document fields the mock has none of: honestly empty.
++      return {_: 'messages.availableReactions', hash: 1, reactions: []};
++
++    case 'messages.getTopReactions':
++    case 'messages.getRecentReactions':
++      // * TL messages.reactions (layer.d.ts:12653): hash + Reaction[].
++      // * reactionEmoji needs only emoticon (layer.d.ts:12608).
++      return {
++        _: 'messages.reactions',
++        hash: 1,
++        reactions: ['👍', '❤️', '🔥', '🎉', '👏', '😍', '🤔', '😮']
++          .slice(0, Math.min(Math.max(Number(params.limit) || 75, 0), 75))
++          .map((emoticon) => ({_: 'reactionEmoji', emoticon}))
++      };
++
++    case 'users.getFullUser': {
++      // * TL users.userFull (layer.d.ts:11855): full_user/chats/users.
++      // * userFull required: settings, notify_settings, common_chats_count.
++      const peerId = params.id?._ === 'inputUserSelf' || params.id?._ === 'inputPeerSelf'
++        ? SELF_ID
++        : String(params.id?.user_id ?? mockPeerIdFromInput(params.id));
++      const user = peerId === SELF_ID ? mockSelf() : mockPeer(peerId);
++      return {
++        _: 'users.userFull',
++        full_user: {
++          _: 'userFull',
++          pFlags: {},
++          id: user.id,
++          settings: {_: 'peerSettings', pFlags: {}},
++          notify_settings: {_: 'peerNotifySettings', show_previews: true, silent: false, mute_until: 0},
++          common_chats_count: 0
++        },
++        chats: [],
++        users: [user]
++      };
++    }
++
++    case 'channels.getFullChannel': {
++      // * TL messages.chatFull (layer.d.ts:2777) with channelFull
++      // * (layer.d.ts:876): read_inbox/outbox_max_id, unread_count,
++      // * chat_photo, notify_settings, bot_info, pts are required.
++      const channelId = params.channel?.channel_id ?? 0;
++      const chat = {
++        _: 'channel',
++        pFlags: {broadcast: true},
++        id: channelId,
++        access_hash: 0,
++        title: 'Mock Channel',
++        photo: {_: 'chatPhotoEmpty'},
++        date: mockNow(),
++        participants_count: 0
++      };
++      return {
++        _: 'messages.chatFull',
++        full_chat: {
++          _: 'channelFull',
++          pFlags: {},
++          id: channelId,
++          about: '',
++          participants_count: 0,
++          read_inbox_max_id: 0,
++          read_outbox_max_id: 0,
++          unread_count: 0,
++          chat_photo: {_: 'photoEmpty', id: 0},
++          notify_settings: {_: 'peerNotifySettings', show_previews: true, silent: false, mute_until: 0},
++          bot_info: [],
++          pts: 1
++        },
++        chats: [chat],
++        users: [mockSelf()]
++      };
++    }
++
++    case 'messages.getFullChat': {
++      // * TL messages.chatFull with chatFull (layer.d.ts:853): id, about,
++      // * participants, notify_settings are required.
++      const chatId = params.chat_id ?? 0;
++      const chat = {
++        _: 'chat',
++        pFlags: {},
++        id: chatId,
++        title: 'Mock Group',
++        photo: {_: 'chatPhotoEmpty'},
++        participants_count: 0,
++        date: mockNow(),
++        version: 1
++      };
++      return {
++        _: 'messages.chatFull',
++        full_chat: {
++          _: 'chatFull',
++          pFlags: {},
++          id: chatId,
++          about: '',
++          participants: {
++            _: 'chatParticipantsForbidden',
++            chat_id: chatId,
++            self_participant: {_: 'chatParticipant', user_id: SELF_ID, inviter_id: SELF_ID, date: mockNow()}
++          },
++          notify_settings: {_: 'peerNotifySettings', show_previews: true, silent: false, mute_until: 0}
++        },
++        chats: [chat],
++        users: [mockSelf()]
++      };
++    }
++
++    case 'messages.getPeerSettings': {
++      // * TL messages.peerSettings (layer.d.ts:11865): settings/chats/users.
++      const peerId = mockPeerIdFromInput(params.peer);
++      return {
++        _: 'messages.peerSettings',
++        settings: {_: 'peerSettings', pFlags: {}},
++        chats: [],
++        users: mockUsersForPeer(peerId)
++      };
++    }
++
+     default:
+       // * never 401/303/420/500 shapes: those trigger retry/DC branches in
+       // * invokeApi and would loop (CONNECTOR-SEAM.md §2, §10.3).
+diff --git a/src/lib/connectors/tauriNetworker.ts b/src/lib/connectors/tauriNetworker.ts
+index 5a138167..4838e39e 100644
+--- a/src/lib/connectors/tauriNetworker.ts
++++ b/src/lib/connectors/tauriNetworker.ts
+@@ -12,7 +12,9 @@
+  *   wrapApiCall (:1083), attachPromise (:1239), isStopped (:1022,
+  *   MOUNT_CLASS_TO debug logger), dcId / isFileNetworker / onDrain /
+  *   setDrainTimeout (setOnDrainIfNeeded :976-994, reached via setBaseDcId
+- *   :379 on the returned networker), transport (changeNetworkerTransport
++ *   :379 on the returned networker), onConnectionStatus/setConnectionStatus
++ *   (factory wiring networkerFactory.ts:76-78, passed at the apiManager
++ *   touchpoint so rootScope learns NET-<dcId> is Connected), transport (changeNetworkerTransport
+  *   :959-964 and premium_toggle :208 read it on pooled networkers),
+  *   changeTransport (:964), destroy (:971, :882 helper path), getMemoryStats
+  *   (:256, pooled iteration). Everything else on MTPNetworker is absent on
+@@ -24,12 +26,31 @@
+  */
+ 
+ import {invokeTl, onTlUpdate} from './tauriBridge';
++// * The one webk import: ConnectionStatus is a standalone leaf enum
++// * (lib/mtproto/connectionStatus.ts, no imports of its own) and the
++// * exact enum type the rootScope 'connection_status_change' listener
++// * expects. Everything else here stays dependency-free.
++import {ConnectionStatus} from '../mtproto/connectionStatus';
++import type {ConnectionStatusChange} from '../mtproto/connectionStatus';
++
++export type {ConnectionStatusChange};
++export {ConnectionStatus};
+ 
+ export {isConnectorEnabled, isTauri} from './tauriBridge';
+ 
+ export interface TauriNetworkerOptions {
+   dcId?: number;
+   updatesProcessor?: ((obj: any) => void) | null;
++  /**
++   * Mirrors MTPNetworker's onConnectionStatus option (networker.ts:280):
++   * the factory wiring dispatches it as rootScope
++   * 'connection_status_change', which is the ONLY writer of the
++   * connection-status dict ConnectionStatusComponent reads
++   * (rootScope.ts:343). Without it the component sees no NET-<dcId>
++   * entry, concludes "not online, never connected" and shows
++   * ConnectionStatus.Waiting ("Waiting for network...") forever.
++   */
++  onConnectionStatus?: ((status: ConnectionStatusChange) => void) | null;
+ }
+ 
+ // * options ApiManager passes to wrapApiCall (InvokeApiOptions). Only the
+@@ -50,7 +71,17 @@ export class TauriNetworker {
+   public transport: any = undefined;
+   public onDrain: (() => void) | undefined = undefined;
+   public activeRequests = 0;
+-  public isOnline = true;
++  // * mirrors MTPNetworker: starts Closed/offline (networker.ts:224-225)
++  // * and flips to Connected via setConnectionStatus below.
++  public isOnline = false;
++  public status: ConnectionStatus = ConnectionStatus.Closed;
++
++  private onConnectionStatus: ((status: ConnectionStatusChange) => void) | null = null;
++
++  /** Real client networkers are named 'NET-' + dcId (networker.ts:291). */
++  public get name(): string {
++    return 'NET-' + this.dcId;
++  }
+ 
+   public updatesProcessor: ((obj: any) => void) | null = null;
+ 
+@@ -62,12 +93,59 @@ export class TauriNetworker {
+       this.updatesProcessor = options.updatesProcessor;
+     }
+ 
++    if(options.onConnectionStatus) {
++      this.onConnectionStatus = options.onConnectionStatus;
++    }
++
+     // * Rust pushes synthesized Updates as Tauri event "tl-update"; land them
+     // * in the same sink, exactly where MTPNetworker default-case messages land.
+     // * Browser mock: no-op subscription (sendMessage returns its envelope).
+     this.unsubscribeUpdates = onTlUpdate((updates) => {
+       this.pushUpdates(updates);
+     });
++
++    // * The fake transport is "open" from birth (every call goes straight
++    // * to tl_invoke): publish Connected exactly where MTPNetworker does
++    // * on transport open (networker.ts onTransportOpen ->
++    // * setConnectionStatus), so rootScope's dict gains NET-<dcId> and
++    // * ConnectionStatusComponent leaves the Waiting state.
++    this.setConnectionStatus(ConnectionStatus.Connected);
++  }
++
++  /**
++   * Mirrors MTPNetworker.setConnectionStatus (networker.ts:1102): flips
++   * isOnline and, on an actual change, emits the networkerStatus object
++   * the factory forwards to rootScope. No scheduleRequest/ping tail --
++   * the fake has no transport to schedule on.
++   */
++  public setConnectionStatus(status: ConnectionStatus, retryAt?: number): void {
++    const isOnline = status === ConnectionStatus.Connected;
++    const willChange = this.status !== status;
++    this.isOnline = isOnline;
++    this.status = status;
++
++    if(willChange) {
++      this.emitConnectionStatus(retryAt);
++    }
++  }
++
++  /** Register (or replace) the status sink and replay the current status to it. */
++  public setOnConnectionStatus(callback: ((status: ConnectionStatusChange) => void) | null): void {
++    this.onConnectionStatus = callback;
++    this.emitConnectionStatus();
++  }
++
++  private emitConnectionStatus(retryAt?: number): void {
++    this.onConnectionStatus?.({
++      _: 'networkerStatus',
++      status: this.status,
++      dcId: this.dcId,
++      name: this.name,
++      isFileNetworker: this.isFileNetworker,
++      isFileDownload: false,
++      isFileUpload: false,
++      retryAt
++    });
+   }
+ 
+   /** Store the updates sink (wired by ApiManager.getNetworker to the factory sink). */
+@@ -88,6 +166,7 @@ export class TauriNetworker {
+   public wrapApiCall(method: string, params: any = {}, _options: WrapApiCallOptions = {}): Promise<any> {
+     return invokeTl(method, params ?? {}).then((result) => {
+       this.connectionInited = true;
++      this.setConnectionStatus(ConnectionStatus.Connected);
+       return result;
+     });
+   }
+@@ -175,6 +254,10 @@ export function getTauriNetworker(options: TauriNetworkerOptions = {}): TauriNet
+     singleton.setUpdatesProcessor(options.updatesProcessor);
+   }
+ 
++  if(options.onConnectionStatus) {
++    singleton.setOnConnectionStatus(options.onConnectionStatus);
++  }
++
+   return singleton;
+ }
+ 
+-- 
+2.43.0
+
+
+From dc8e368eeba183d922d5122c6a51f9ab25200a60 Mon Sep 17 00:00:00 2001
+From: telegram-rust-desktop <dev@local>
+Date: Fri, 11 Dec 2026 03:29:54 +0100
+Subject: [PATCH 4/4] connector: forge fixes - pts/seq split, difference,
+ checkPassword, QR seed (C7 fix)
+
+---
+ src/config/state.ts                  |   4 +-
+ src/lib/connectors/tauriBridge.ts    | 288 +++++++++++++++++++++++----
+ src/lib/connectors/tauriNetworker.ts |  12 ++
+ 3 files changed, 268 insertions(+), 36 deletions(-)
+
+diff --git a/src/config/state.ts b/src/config/state.ts
+index 4048766f..0da00ce2 100644
+--- a/src/config/state.ts
++++ b/src/config/state.ts
+@@ -659,7 +659,9 @@ export const STATE_INIT: State = {
+   version: STATE_VERSION,
+   build: BUILD,
+   authState: {
+-    _: IS_MOBILE ? 'authStateSignIn' : 'authStateSignQr'
++    // [connector] the tauri connector has no QR sign-in backend (phone auth
++    // only), so seed phone sign-in instead of the desktop QR default.
++    _: import.meta.env.VITE_CONNECTOR === 'tauri' ? 'authStateSignIn' : IS_MOBILE ? 'authStateSignIn' : 'authStateSignQr'
+   },
+   userId: undefined,
+   hiddenPinnedMessages: {},
+diff --git a/src/lib/connectors/tauriBridge.ts b/src/lib/connectors/tauriBridge.ts
+index 3cfea61f..da4fb73d 100644
+--- a/src/lib/connectors/tauriBridge.ts
++++ b/src/lib/connectors/tauriBridge.ts
+@@ -12,7 +12,10 @@
+  * (window.__TAURI_INTERNALS__ exists only there).
+  *
+  * Outside Tauri (plain browser preview) a clearly-labelled in-memory mock
+- * implements the 8 batch-1 methods plus the C4 updates.getState /
++ * implements the same method set as the Rust registry (20 methods plus
++ * updates.getDifference / updates.getChannelDifference — also answered
++ * under the short alias channels.getDifference — and auth.checkPassword)
++ * and the C4 updates.getState /
+  * contacts.getContacts / account.getContentSettings shapes and the
+  * C4-open dialog-open set (help.getConfig/getAppConfig,
+  * messages.getAvailableReactions/getTopReactions/getRecentReactions,
+@@ -238,18 +241,66 @@ const mockHistory: Record<string, MockMessage[]> = {
+   ]
+ };
+ 
+-// * pts/seq counter shared by messages.getHistory, the sendMessage/readHistory
+-// * envelopes and updates.getState: starts at 1 (so the first getState pts/seq is
+-// * non-zero, as apiUpdatesManager requires) and increments on sendMessage.
+-let mockPts = 1;
++// * pts and seq are SEPARATE counters (both start at 0): sendMessage
++// * increments both, readHistory increments pts only (its affectedMessages
++// * pts consumes no seq), getHistory/getState report the current values.
++// * apiUpdatesManager advances pts and seq independently (pts gaps park
++// * updates in pendingPtsUpdates, seq gaps in pendingSeqUpdates), so
++// * sharing one counter would turn a readHistory into a false seq gap.
++let mockPts = 0;
++let mockSeq = 0;
+ const mockNextId: Record<string, number> = {
+   [PEER_IDS[0]]: 4,
+   [PEER_IDS[1]]: 3
+ };
+ 
+-// * random_id dedupe: a retried send (invokeApi 500-retry) returns the same envelope
++// * random_id dedupe: a retried send (invokeApi 500-retry) returns the same envelope.
++// * Bounded FIFO (1024): insertion order is eviction order, a hit does not refresh.
++const MOCK_DEDUP_LIMIT = 1024;
+ const mockSentByRandomId = new Map<string, any>();
+ 
++function mockRememberSent(dedupeKey: string, envelope: any): void {
++  mockSentByRandomId.set(dedupeKey, envelope);
++  while(mockSentByRandomId.size > MOCK_DEDUP_LIMIT) {
++    const oldest = mockSentByRandomId.keys().next().value;
++    if(oldest == null) {
++      break;
++    }
++
++    mockSentByRandomId.delete(oldest);
++  }
++}
++
++// * deterministic non-zero mock bytes (salts are not secrets in the mock).
++function mockBytes(seed: number, length: number): Uint8Array {
++  return Uint8Array.from({length}, (_, i) => ((seed + i * 31) & 0xff) || 1);
++}
++
++// * the well-known 2048-bit DH prime pinned in lib/crypto/dhValidation.ts:
++// * srp.ts verifyDhPrimeAndGenerator fast-paths this exact hex (g=3), so
++// * computeSRP validates the mock algo shape instead of Miller-Rabin-ing a
++// * random prime and throwing.
++const MOCK_DH_PRIME_HEX =
++  'c71caeb9c6b1c9048e6c522f70f13f73980d40238e3e21c14934d037563d930f' +
++  '48198a0aa7c14058229493d22530f4dbfa336f6e0ac925139543aed44cce7c37' +
++  '20fd51f69458705ac68cd4fe6b6b13abdc9746512969328454f18faf8c595f64' +
++  '2477fe96bb2a941d5bcd1d4ac8cc49880708fa9b378e3c4f3a9060bee67cf9a4' +
++  'a4a695811051907e162753b56b0f6b410dba74d8a84b2a14b3144e0ef1284754' +
++  'fd17ed950d5965b4b9dd46582db1178d169c6bc465b0d6ff9ca3928fef5b9ae4' +
++  'e418fc15e83ebea0f87fa9ff5eed70050ded2849f47bf959d956850ce929851f' +
++  '0d8115f635b105ee2e4e15d04b2454bf6f4fadf034b10403119cd8e3b92fcc5b';
++
++function mockPasswordAlgo(): any {
++  return {
++    _: 'passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow',
++    salt1: mockBytes(0x11, 32),
++    salt2: mockBytes(0x77, 32),
++    g: 3,
++    p: Uint8Array.from({length: MOCK_DH_PRIME_HEX.length / 2}, (_, i) =>
++      parseInt(MOCK_DH_PRIME_HEX.slice(i * 2, i * 2 + 2), 16))
++  };
++}
++
+ function mockPeerIdFromInput(peer: any): string {
+   if(!peer || typeof peer !== 'object') {
+     return PEER_IDS[0];
+@@ -280,7 +331,7 @@ function mockUsersForPeer(peerId: string): any[] {
+   return [mockSelf(), mockPeer(peerId)];
+ }
+ 
+-function mockDialogs(): any {
++function mockDialogs(params: Record<string, any> = {}): any {
+   const dialogs = PEER_IDS.map((peerId) => {
+     const history = mockHistory[peerId] ?? [];
+     const top = history[history.length - 1];
+@@ -300,12 +351,53 @@ function mockDialogs(): any {
+     };
+   });
+ 
++  // * honor limit/offset_id/offset_peer paging (mirrors the Rust row):
++  // * start after the anchor dialog whose top_message is offset_id and
++  // * whose peer matches offset_peer; a truncated page is a dialogsSlice
++  // * with count = total dialogs (layer.d.ts:2688), a full page is dialogs.
++  const total = dialogs.length;
++  const offsetId = Number(params.offset_id) || 0;
++  let start = 0;
++  if(offsetId) {
++    const pos = dialogs.findIndex((dialog) => {
++      if(dialog.top_message !== offsetId) {
++        return false;
++      }
++
++      const offsetPeer = params.offset_peer;
++      return !offsetPeer || offsetPeer._ === 'inputPeerEmpty' ||
++        mockPeerIdFromInput(offsetPeer) === String(dialog.peer.user_id);
++    });
++    if(pos >= 0) {
++      start = pos + 1;
++    }
++  }
++
++  const rawLimit = Number(params.limit);
++  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : total;
++  const pageDialogs = dialogs.slice(start, start + limit);
++  const pagePeerIds = pageDialogs.map((dialog) => String(dialog.peer.user_id));
++  const pageMessages = pagePeerIds
++    .map((peerId) => mockHistory[peerId]?.[mockHistory[peerId].length - 1])
++    .filter(Boolean);
++  const pageUsers = [mockSelf(), ...pagePeerIds.map(mockPeer)];
++  if(start + pageDialogs.length < total) {
++    return {
++      _: 'messages.dialogsSlice',
++      count: total,
++      dialogs: pageDialogs,
++      messages: pageMessages,
++      chats: [],
++      users: pageUsers
++    };
++  }
++
+   return {
+     _: 'messages.dialogs',
+-    dialogs,
+-    messages: PEER_IDS.map((peerId) => mockHistory[peerId][mockHistory[peerId].length - 1]).filter(Boolean),
++    dialogs: pageDialogs,
++    messages: pageMessages,
+     chats: [],
+-    users: [mockSelf(), ...PEER_IDS.map(mockPeer)]
++    users: pageUsers
+   };
+ }
+ 
+@@ -339,17 +431,43 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+       };
+     }
+ 
+-    case 'account.getPassword':
+-      // * no 2FA in the mock: has_password stays unset so Web K never enters
+-      // * the SRP checkPassword path (not a batch-1 method).
++    case 'auth.checkPassword':
++      // * mock accepts any proof (the SRP computation in passwordManager.ts
++      // * still runs against the account.getPassword shape below first);
++      // * idempotent: repeated submits return the same authorization.
+       return {
+-        _: 'account.password',
++        _: 'auth.authorization',
+         pFlags: {},
+-        new_algo: {_: 'passwordKdfAlgoUnknown'},
+-        new_secure_algo: {_: 'securePasswordKdfAlgoUnknown'},
+-        secure_random: new Uint8Array(32)
++        user: mockSelf()
+       };
+ 
++    case 'account.getPassword': {
++      // * parseable has_password shape, aligned with the Rust handler and
++      // * layer.d.ts:5513 (AccountPassword): current_algo is the
++      // * SHA256-PBKDF2 algo (layer.d.ts:9572, with salt1/salt2/g/p),
++      // * srp_B is the 256-byte big-endian encoding of 2 (srp.ts:62-68
++      // * requires 248 <= len(srp_B) <= 256 and 0 < B < p, so a [0] placeholder
++      // * would throw in computeSRP before checkPassword is ever reached),
++      // * new_secure_algo is a SecurePasswordKdfAlgo itself (layer.d.ts:9584)
++      // * and secure_random is the top-level byte field (layer.d.ts:5526).
++      const srpB = new Uint8Array(256);
++      srpB[255] = 2;
++      return {
++        _: 'account.password',
++        pFlags: {has_password: true},
++        current_algo: mockPasswordAlgo(),
++        srp_B: srpB,
++        srp_id: 0,
++        hint: '',
++        new_algo: mockPasswordAlgo(),
++        new_secure_algo: {
++          _: 'securePasswordKdfAlgoPBKDF2HMACSHA512iter100000',
++          salt: mockBytes(0x3d, 32)
++        },
++        secure_random: mockBytes(0x5a, 32)
++      };
++    }
++
+     case 'account.getContentSettings':
+       // * TL account.contentSettings (webk/src/layer.d.ts:10537): pFlags is
+       // * required and reads as {} for both flags off - appPrivacyManager and
+@@ -376,24 +494,41 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+     }
+ 
+     case 'messages.getDialogs':
+-      return mockDialogs();
++      return mockDialogs(params);
+ 
+     case 'messages.getHistory': {
+       const peerId = mockPeerIdFromInput(params.peer);
+       const all = mockHistory[peerId] ?? [];
+       const offsetId = Number(params.offset_id) || 0;
+       const limit = Number(params.limit) || all.length || 20;
++      // * add_offset skips that many newest-first entries (negative clamps to 0).
++      const addOffset = Math.max(0, Math.floor(Number(params.add_offset) || 0));
+       // * TL returns newest first; page ends strictly below offset_id.
+-      const page = [...all].reverse().filter((m) => !offsetId || m.id < offsetId).slice(0, limit);
+-      return {
+-        _: 'messages.messages',
++      const matching = [...all].reverse().filter((m) => !offsetId || m.id < offsetId);
++      const page = matching.slice(addOffset, addOffset + limit);
++      const base = {
+         messages: page,
+         topics: [],
+         chats: [],
+         users: mockUsersForPeer(peerId),
++        // * pts field (read by requestHistory for channel state) tracks the pts counter.
+         pts: mockPts,
+         pts_count: 0
+       };
++      if(addOffset + page.length < matching.length) {
++        // * more remain below this page: a slice, count = total matching (layer.d.ts:2717).
++        return {
++          _: 'messages.messagesSlice',
++          pFlags: {},
++          count: matching.length,
++          ...base
++        };
++      }
++
++      return {
++        _: 'messages.messages',
++        ...base
++      };
+     }
+ 
+     case 'messages.sendMessage': {
+@@ -408,54 +543,137 @@ async function mockInvokeTl(method: string, params: Record<string, any>): Promis
+       const id = mockNextId[peerId] = (mockNextId[peerId] ?? history.length + 1);
+       mockNextId[peerId] = id + 1;
+       const message = mockMessage(id, peerId, SELF_ID, String(params.message ?? ''), mockNow(), true);
++      // * echo random_id verbatim onto the served message (spec); pairing
++      // * below keys off params.random_id, not this field.
++      message.random_id = params.random_id;
+       if(Array.isArray(params.entities) && params.entities.length) {
+         message.entities = params.entities;
+       }
+ 
+       history.push(message);
+       mockPts += 1;
++      mockSeq += 1;
++      // * pairing combo, verified against appMessagesManager: an envelope
++      // * updateMessageID FIRST (onUpdateMessageId, :11504, sets
++      // * pendingByMessageId from pendingByRandomId) lets the following
++      // * updateNewMessage finalize the optimistic bubble
++      // * (checkPendingMessage, :11669/:13458). An updateShortSentMessage
++      // * inside an envelope pairs nothing: apiUpdatesManager
++      // * processUpdateMessage has no case for it (default warn) and no
++      // * listener is registered for it, and its pts would duplicate-consume
++      // * the pts_count of the updateNewMessage. (Top-level
++      // * updateShortSentMessage is handled specially at :3494, but that
++      // * return shape carries no envelope seq and diverges from the Rust row.)
++      const sentUpdates: any[] = [];
++      if(params.random_id != null) {
++        sentUpdates.push({
++          _: 'updateMessageID',
++          id,
++          random_id: params.random_id
++        });
++      }
++
++      sentUpdates.push({
++        _: 'updateNewMessage',
++        message,
++        pts: mockPts,
++        pts_count: 1
++      });
+       const envelope: any = {
+         _: 'updates',
+-        updates: [{
+-          _: 'updateNewMessage',
+-          message,
+-          pts: mockPts,
+-          pts_count: 1
+-        }],
++        updates: sentUpdates,
+         users: mockUsersForPeer(peerId),
+         chats: [],
+         date: mockNow(),
+-        seq: mockPts
++        seq: mockSeq
+       };
+ 
+       if(randomId) {
+-        mockSentByRandomId.set(dedupeKey, envelope);
++        mockRememberSent(dedupeKey, envelope);
+       }
+ 
+       return envelope;
+     }
+ 
+     case 'messages.readHistory':
++      // * pts only, no seq change (spec); layer.d.ts:5399 tag is
++      // * messages.affectedMessages (the bare affectedMessages tag matched nothing).
+       mockPts += 1;
+       return {
+-        _: 'affectedMessages',
++        _: 'messages.affectedMessages',
+         pts: mockPts,
+-        pts_count: 0
++        pts_count: 1,
++        offset: 0
+       };
+ 
+     case 'updates.getState':
+       // * TL updates.state (webk/src/layer.d.ts:4234): pts/qts/date/seq/
+-      // * unread_count, all numbers. pts/seq are the mockPts counter above
+-      // * (starts at 1, incremented by sendMessage/readHistory); the mock
+-      // * dialogs are all read, so unread_count is 0.
++      // * unread_count, all numbers, from the SEPARATE counters above;
++      // * the mock dialogs are all read, so unread_count is 0.
+       return {
+         _: 'updates.state',
+         pts: mockPts,
+         qts: 0,
+         date: mockNow(),
+-        seq: mockPts,
++        seq: mockSeq,
++        unread_count: 0
++      };
++
++    case 'updates.getDifference': {
++      // * empty difference. req pts above the current counter bumps the
++      // * counter to req (spec), so the returned state never moves pts back.
++      // * layer.d.ts:4256 updates.difference carries a state field
++      // * (intermediate_state is the differenceSlice field, :4266) and
++      // * apiUpdatesManager:480 reads .state for a non-slice difference,
++      // * recursing only on a slice (:497) — so both keys name the same
++      // * state object and the reply terminates.
++      const reqPts = Number(params.pts);
++      if(Number.isFinite(reqPts) && reqPts > mockPts) {
++        mockPts = Math.floor(reqPts);
++      }
++
++      const state: any = {
++        _: 'updates.state',
++        pts: mockPts,
++        qts: 0,
++        date: mockNow(),
++        seq: mockSeq,
+         unread_count: 0
+       };
++      return {
++        _: 'updates.difference',
++        new_messages: [],
++        new_encrypted_messages: [],
++        new_update_ids: [],
++        deleted_update_ids: [],
++        other_updates: [],
++        chats: [],
++        users: [],
++        state,
++        intermediate_state: state
++      };
++    }
++
++    case 'updates.getChannelDifference':
++    // * the method Web K actually invokes is updates.getChannelDifference
++    // * (apiUpdatesManager.ts:543; layer.d.ts:25498); channels.getDifference
++    // * is kept as an alias for the spec shorthand.
++    case 'channels.getDifference': {
++      // * empty channel difference (layer.d.ts:6245): final=true terminates
++      // * the !final recursion in apiUpdatesManager (:598) and pts feeds its
++      // * channelState.pts (:555). No per-channel counter in the mock, so
++      // * pts echoes the request (falling back to the pts counter).
++      const reqPts = Number(params.pts);
++      return {
++        _: 'updates.channelDifference',
++        pFlags: {final: true},
++        pts: Number.isFinite(reqPts) ? Math.floor(reqPts) : mockPts,
++        new_messages: [],
++        other_updates: [],
++        chats: [],
++        users: []
++      };
++    }
+ 
+     case 'contacts.getContacts':
+       // * TL contacts.contacts (webk/src/layer.d.ts:2629): empty result -
+diff --git a/src/lib/connectors/tauriNetworker.ts b/src/lib/connectors/tauriNetworker.ts
+index 4838e39e..9530650a 100644
+--- a/src/lib/connectors/tauriNetworker.ts
++++ b/src/lib/connectors/tauriNetworker.ts
+@@ -155,6 +155,18 @@ export class TauriNetworker {
+ 
+   /** Entry point for the bridge: deliver one synthesized TL Updates object. */
+   public pushUpdates(updates: any): void {
++    // * validate before handing to apiUpdatesManager: a malformed payload
++    // * (non-object, wrong tag, non-array updates, or an update without a
++    // * string _ tag) is dropped with a warning, never dispatched.
++    const valid = updates && typeof updates === 'object' &&
++      updates._ === 'updates' && Array.isArray(updates.updates) &&
++      updates.updates.every((update: any) =>
++        update && typeof update === 'object' && typeof update._ === 'string');
++    if(!valid) {
++      console.warn('[connector] dropping invalid tl-update payload (expected {_: updates, updates: [{_}, ...]})');
++      return;
++    }
++
+     this.updatesProcessor?.(updates);
+   }
+ 
 -- 
 2.43.0
 

@@ -1,0 +1,22 @@
+{
+  "method": "updates.getDifference",
+  "setup": "ready",
+  "request": {
+    "pts": 0,
+    "date": 0,
+    "qts": -1
+  },
+  "expect_tag": "updates.difference",
+  "expect_keys": [
+    "_",
+    "new_messages",
+    "new_encrypted_messages",
+    "new_update_ids",
+    "deleted_update_ids",
+    "other_updates",
+    "chats",
+    "users",
+    "state",
+    "intermediate_state"
+  ]
+}

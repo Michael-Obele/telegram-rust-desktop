@@ -4,11 +4,14 @@
 //! and results; ids may arrive as numbers or decimal strings).
 
 use super::builders::*;
-use super::{RpcError, current_seq, map_engine_error, next_seq};
+use super::{
+    RpcError, bump_pts, bump_pts_and_seq, bump_pts_to_at_least, current_pts, current_seq,
+    map_engine_error,
+};
 use crate::engine::Engine;
 use crate::types::{AuthState, DialogSummary, Message as EngineMessage};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +20,23 @@ fn now_sec() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn is_mock_engine(engine: &dyn Engine) -> bool {
+    engine
+        .engine_info()
+        .map(|info| info.kind == "mock")
+        .unwrap_or(false)
+}
+
+/// TL auth.authorization ({_: auth.authorization, pFlags, user}) for the
+/// signed-in self user; shared by signIn (mock) and checkPassword.
+fn authorization_object(engine: &dyn Engine) -> Value {
+    json!({
+        "_": "auth.authorization",
+        "pFlags": {},
+        "user": self_user_object(engine, now_sec()),
+    })
 }
 
 fn as_object(params: &Value) -> Result<&Map<String, Value>, RpcError> {
@@ -113,10 +133,13 @@ pub fn auth_send_code(engine: &dyn Engine, params: &Value) -> Result<Value, RpcE
 /// auth.signIn: params {phone_number, phone_code_hash, phone_code}
 /// (also accepts code, and email_verification.code for shape parity).
 /// Engine: auth_submit("code", code), mock code "12345" -> wait_password.
-/// A correct code therefore returns 401 SESSION_PASSWORD_NEEDED, the real
-/// TL signal Web K AuthCodeCard catches to open the password card. If the
-/// engine is already Ready after the submit, returns auth.authorization
-/// with the self user. Wrong code -> 400 PHONE_CODE_INVALID.
+/// Forge spec: on a MOCK engine (engine_info.kind == "mock") a correct
+/// code returns auth.authorization directly (no 401, no password card).
+/// On a non-mock engine a correct code still returns 401
+/// SESSION_PASSWORD_NEEDED, the real TL signal Web K AuthCodeCard
+/// catches to open the password card (auth.checkPassword completes it).
+/// Already-Ready after submit returns auth.authorization on any engine.
+/// Wrong code -> 400 PHONE_CODE_INVALID.
 pub fn auth_sign_in(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
     let params = as_object(params)?;
     let code = params
@@ -139,18 +162,38 @@ pub fn auth_sign_in(engine: &dyn Engine, params: &Value) -> Result<Value, RpcErr
         }
     })?;
     match state {
+        AuthState::WaitPassword if is_mock_engine(engine) => Ok(authorization_object(engine)),
         AuthState::WaitPassword => Err(RpcError::new(
             401,
             "SESSION_PASSWORD_NEEDED cloud password required after login code",
         )),
-        AuthState::Ready => Ok(json!({
-            "_": "auth.authorization",
-            "pFlags": {},
-            "user": self_user_object(engine, now_sec()),
-        })),
+        AuthState::Ready => Ok(authorization_object(engine)),
         _ => Err(RpcError::bad_request_detail(
             "AUTH_NOT_READY",
             "signIn did not reach wait_password or ready",
+        )),
+    }
+}
+
+/// auth.checkPassword: params {password: InputCheckPasswordSRP}
+/// (layer.d.ts AuthCheckPassword). Forge spec: accept ANY proof shape
+/// (the SRP fields are not inspected; the mock/real-TDLib password check
+/// happens engine-side behind Engine::auth_submit), drive the engine
+/// password submit when it sits in wait_password, and return
+/// auth.authorization. Idempotent when already Ready (no submit). Any
+/// other engine state is an honest 400 AUTH_NOT_READY.
+pub fn auth_check_password(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    match engine.auth_state_get().map_err(|err| map_engine_error(err, Some("AUTH_NOT_READY")))? {
+        AuthState::Ready => Ok(authorization_object(engine)),
+        AuthState::WaitPassword => {
+            engine
+                .auth_submit("password", "connector-check-password")
+                .map_err(|err| map_engine_error(err, Some("AUTH_NOT_READY")))?;
+            Ok(authorization_object(engine))
+        }
+        _ => Err(RpcError::bad_request_detail(
+            "AUTH_NOT_READY",
+            "checkPassword requires wait_password or ready",
         )),
     }
 }
@@ -206,58 +249,24 @@ pub(crate) fn password_algo() -> Value {
     })
 }
 
-/// account.getPassword: no params. Mock engines (engine_info.kind ==
-/// "mock") return the no-password shape (see the is_mock branch);
-/// other engines return {_: account.password, pFlags.has_password,
-/// current_algo, srp_B, srp_id, hint, new_algo, new_secure_algo,
-/// secure_random} with byte fields as JSON number arrays (C3
-/// converts to Uint8Array) for the real TDLib path.
+/// account.getPassword: no params. Forge spec: ONE parseable shape for
+/// every engine (mock included), per layer.d.ts:5513 AccountPassword:
+/// pFlags.has_password true, current_algo/new_algo the SHA256-PBKDF2
+/// ModPow algo (layer.d.ts:9567: salt1/salt2 byte arrays, g, p),
+/// srp_B, srp_id 0, hint "", new_secure_algo the layer
+/// SecurePasswordKdfAlgoPBKDF2HMACSHA512iter100000 (:9586) with salt,
+/// secure_random bytes. Byte fields are JSON number arrays (the C3
+/// shim converts them to Uint8Array).
 ///
-/// SRP reality check (webk/src/lib/crypto/srp.ts computeSRP): the JS
-/// path casts current_algo to the SHA256-PBKDF2 algo, validates p/g via
-/// verifyDhPrimeAndGenerator (fast path: known prime above + g in
-/// {3,4,5,7}) and requires 248 <= len(srp_B) <= 256 and 0 < B < p. The
-/// values below satisfy those checks (known prime, g=3, srp_B is the
-/// 256-byte big-endian encoding of 2) so untouched computeSRP does not
-/// throw on shape alone. srp_B is NOT g^b mod p for any password the
-/// engine knows: no proof computed from it verifies against anything.
-/// Mock-mode completion therefore needs the documented C3 intercept:
-/// in connector mode, PasswordManager.getInputCheckPassword / check
-/// (webk/src/lib/appManagers/passwordManager.ts:69-88) must skip SRP and
-/// hand the entered password to Rust (the auth.checkPassword registry
-/// row in the next batch wires Engine auth_submit("password", ...);
-/// for the real TDLib path the same intercept sends plaintext to
-/// checkAuthenticationPassword). Until C3 lands that intercept, a Web K
-/// password submit computes a proof locally then fails at the
-/// unimplemented auth.checkPassword (400) - a known batch-1 gap, not a
-/// wrong shape. PasswordCard itself only reads hint from this result.
-pub fn account_get_password(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
-    // * Mock alignment (C4-open): when the engine is the spike mock
-    // * (engine_info.kind == "mock"), return the no-password shape the JS
-    // * browser mock uses (tauriBridge.ts account.getPassword): pFlags
-    // * carries NO has_password (layer.d.ts:5513 AccountPassword:
-    // * has_password is an optional pFlag), new_algo/new_secure_algo are
-    // * the Unknown algos and secure_random is 32 zero bytes. Web K reads
-    // * pFlags.has_password to decide whether to enter its SRP 2FA card
-    // * (PasswordManager), so in spike mode it skips the card entirely.
-    // * The real-shape path below is kept for a non-mock engine (the
-    // * future TDLib engine, whose kind is not "mock"): it returns the
-    // * full SRP parameter set Web K's computeSRP validates, documented
-    // * above. If engine_info itself fails, fall through to the real
-    // * shape rather than pretending there is no password.
-    let is_mock = engine
-        .engine_info()
-        .map(|info| info.kind == "mock")
-        .unwrap_or(false);
-    if is_mock {
-        return Ok(json!({
-            "_": "account.password",
-            "pFlags": {},
-            "new_algo": {"_": "passwordKdfAlgoUnknown"},
-            "new_secure_algo": {"_": "securePasswordKdfAlgoUnknown"},
-            "secure_random": vec![0u8; 32],
-        }));
-    }
+/// SRP reality check (webk/src/lib/crypto/srp.ts:59-68 computeSRP):
+/// the JS path validates p/g (fast path: known prime above + g=3) and
+/// REQUIRES 248 <= len(srp_B) <= 256 and 0 < B < p, throwing otherwise
+/// BEFORE auth.checkPassword is reached (passwordManager.ts:70-88).
+/// So srp_B is the 256-byte big-endian encoding of 2, not a [0]
+/// placeholder: the shape must survive untouched computeSRP. srp_B is
+/// NOT g^b mod p for any password the engine knows; completion goes
+/// through auth.checkPassword, which accepts any proof engine-side.
+pub fn account_get_password(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
     let algo = password_algo();
     let mut srp_b = vec![0u8; 256];
     srp_b[255] = 2;
@@ -335,8 +344,13 @@ pub fn messages_get_dialogs(engine: &dyn Engine, params: &Value) -> Result<Value
             match offset_peer {
                 None => true,
                 Some(peer) => {
-                    // inputPeerEmpty / absent peer matches any anchor.
-                    if peer.get("_").and_then(Value::as_str) == Some("inputPeerEmpty") {
+                    // inputPeerEmpty / self tags / absent peer match any anchor
+                    // (strict resolve_peer would synth a self dialog that
+                    // matches no real dialog, so handle them before it).
+                    if matches!(
+                        peer.get("_").and_then(Value::as_str),
+                        Some("inputPeerEmpty" | "inputPeerSelf" | "inputUserSelf")
+                    ) {
                         true
                     } else {
                         resolve_peer_with_dialogs(std::slice::from_ref(dialog), peer).is_ok()
@@ -425,13 +439,17 @@ fn collect_users_and_chats(
 
 /// messages.getHistory: params {peer, offset_id, offset_date,
 /// add_offset, limit, max_id, min_id, hash}. Engine:
-/// chat_history_load(chat, before, limit) where before derives from
+/// chat_history_load(chat, before, fetch) where before derives from
 /// offset_id (0 = newest page). Engine returns ascending; TL returns
-/// descending, so the page is reversed. add_offset / min_id / max_id /
-/// offset_date are accepted and ignored in batch 1 (documented limit;
-/// Web K commonOptions sends zeros for the first page). Result:
-/// messages.messages {messages, chats, users} with the peer chat/user
-/// plus every distinct message author in users[].
+/// descending, so the page is reversed. add_offset skips that many
+/// newest-first entries of the matching set (below offset_id).
+/// max_id/min_id/offset_date are accepted and ignored (documented
+/// limit). When more messages remain below the page the result is
+/// messages.messagesSlice {count: total matching below offset_id,
+/// messages, topics, chats, users} (layer.d.ts:2720; mirrors the JS
+/// mock bridge slice rule); otherwise messages.messages
+/// {messages, topics, chats, users} with the peer chat/user plus
+/// every distinct message author in users[].
 pub fn messages_get_history(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
     let params = as_object(params)?;
     let peer = params
@@ -439,24 +457,57 @@ pub fn messages_get_history(engine: &dyn Engine, params: &Value) -> Result<Value
         .ok_or_else(|| RpcError::bad_request_detail("PEER_ID_INVALID", "missing peer"))?;
     let dialog = resolve_peer(engine, peer)?;
     let limit = opt_i64(params, &["limit"]).unwrap_or(20).clamp(1, 1000);
+    let add_offset = opt_i64(params, &["add_offset"]).unwrap_or(0).max(0);
     let offset_id = opt_i64(params, &["offset_id"]).unwrap_or(0);
     let before_id = if offset_id != 0 {
         Some(engine_message_id_for_tl(&dialog.chat_id, offset_id))
     } else {
         None
     };
-    let mut messages = engine
-        .chat_history_load(&dialog.chat_id, before_id.as_deref(), limit)
+    // One extra row past the page detects "more remain" without a
+    // second load in the common case; the engine caps loads at 10000.
+    let fetch = (limit + add_offset + 1).clamp(1, 10_000);
+    let mut fetched = engine
+        .chat_history_load(&dialog.chat_id, before_id.as_deref(), fetch)
         .map_err(|err| map_engine_error(err, Some("MESSAGE_ID_INVALID")))?;
-    messages.reverse();
-    let tl_messages: Vec<Value> = messages
+    fetched.reverse();
+    let fetched_len = fetched.len() as i64;
+    let has_more = fetched_len > add_offset + limit;
+    let page: Vec<EngineMessage> = fetched
+        .into_iter()
+        .skip(add_offset as usize)
+        .take(limit as usize)
+        .collect();
+    let tl_messages: Vec<Value> = page
         .iter()
         .map(|message| message_object(message, Some(&dialog)))
         .collect();
-    let (users, chats) = collect_users_and_chats(engine, &dialog, &messages, now_sec());
+    let (users, chats) = collect_users_and_chats(engine, &dialog, &page, now_sec());
+    if has_more {
+        // count = total matching below offset_id (mock-scale exact;
+        // capped by the engine 10000 load limit on huge histories).
+        let count = if fetch >= 10_000 {
+            fetched_len
+        } else {
+            engine
+                .chat_history_load(&dialog.chat_id, before_id.as_deref(), 10_000)
+                .map_err(|err| map_engine_error(err, Some("MESSAGE_ID_INVALID")))?
+                .len() as i64
+        };
+        return Ok(json!({
+            "_": "messages.messagesSlice",
+            "pFlags": {},
+            "count": count,
+            "messages": tl_messages,
+            "topics": [],
+            "chats": chats,
+            "users": users,
+        }));
+    }
     Ok(json!({
         "_": "messages.messages",
         "messages": tl_messages,
+        "topics": [],
         "chats": chats,
         "users": users,
     }))
@@ -465,13 +516,21 @@ pub fn messages_get_history(engine: &dyn Engine, params: &Value) -> Result<Value
 /// users.getUsers: params {id: [InputUser]}. Result is a bare TL array
 /// of user objects (handler result type Array<User> in layer.d.ts).
 /// inputUserSelf -> self; known user dialogs -> full user objects;
-/// unknown numeric ids -> {_: userEmpty, id}.
+/// unknown numeric ids -> {_: userEmpty, id}. Forge spec: at most 100
+/// ids (else 400) and every id must be integral i64 (else 400
+/// USER_ID_INVALID via user_object_for_input_user/parse_i64_value).
 pub fn users_get_users(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
     let params = as_object(params)?;
     let ids = params
         .get("id")
         .and_then(Value::as_array)
         .ok_or_else(|| RpcError::bad_request_detail("INVALID_PARAMS", "missing id array"))?;
+    if ids.len() > 100 {
+        return Err(RpcError::bad_request_detail(
+            "INVALID_PARAMS",
+            format!("too many ids: {} exceeds max 100", ids.len()),
+        ));
+    }
     let now = now_sec();
     let mut out = Vec::with_capacity(ids.len());
     for input in ids {
@@ -481,8 +540,11 @@ pub fn users_get_users(engine: &dyn Engine, params: &Value) -> Result<Value, Rpc
 }
 
 /// messages.readHistory: params {peer, max_id}. Result:
-/// messages.affectedMessages {pts, pts_count: 1} with pts from the
-/// connector sequence counter. Deviation: the Engine trait has no
+/// messages.affectedMessages {pts, pts_count: 1, offset: 0} where pts
+/// is the bumped pts counter ONLY (seq untouched, forge spec; offset
+/// is per the spec shape even though layer.d.ts:5398 affectedMessages
+/// has no offset field - extra keys are ignored by Web K). Deviation:
+/// the Engine trait has no
 /// read-marking operation, so this validates the peer, consumes a pts,
 /// and changes nothing in engine state (unread counts stay as seeded).
 /// Web K applies its own local read state from the returned pts
@@ -500,14 +562,81 @@ pub fn messages_read_history(engine: &dyn Engine, params: &Value) -> Result<Valu
     let _ = opt_i64(params, &["max_id"]);
     Ok(json!({
         "_": "messages.affectedMessages",
-        "pts": next_seq(),
+        "pts": bump_pts(),
         "pts_count": 1,
+        "offset": 0,
     }))
 }
 
-fn sent_dedup() -> &'static Mutex<HashMap<(String, String), Value>> {
-    static DEDUP: OnceLock<Mutex<HashMap<(String, String), Value>>> = OnceLock::new();
-    DEDUP.get_or_init(|| Mutex::new(HashMap::new()))
+/// random_id validation (forge spec: integral i64). JSON numbers must
+/// be integral i64 (parse_i64_value). One documented extension: Web K
+/// randomLong() returns a decimal STRING (webk/src/helpers/random.ts:
+/// 14-16) and layer.d.ts MessagesSendMessage.random_id is
+/// string|number, so a decimal string parsing to i64 is accepted and
+/// echoed VERBATIM (JS pending keys are the original string; converting
+/// via f64 would lose precision above 2^53 and break pairing). Floats,
+/// non-numeric strings, bools, and i64-overflowing values are 400.
+fn validated_random_id(params: &Map<String, Value>) -> Result<(i64, Value), RpcError> {
+    let value = params.get("random_id").ok_or_else(|| {
+        RpcError::bad_request_detail("RANDOM_ID_INVALID", "missing random_id")
+    })?;
+    let parsed = parse_i64_value(value).or_else(|| match value {
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    });
+    match parsed {
+        Some(id) => Ok((id, value.clone())),
+        None => Err(RpcError::bad_request_detail(
+            "RANDOM_ID_INVALID",
+            "random_id must be an integral i64",
+        )),
+    }
+}
+
+/// Bounded send dedup (forge spec: 1024 entries, FIFO eviction).
+/// A replay hit does not refresh order (FIFO, not LRU).
+const SENT_DEDUP_CAP: usize = 1024;
+
+struct SentDedup {
+    map: HashMap<(String, i64), Value>,
+    order: VecDeque<(String, i64)>,
+}
+
+impl SentDedup {
+    fn insert(&mut self, key: (String, i64), value: Value) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            return;
+        }
+        while self.map.len() >= SENT_DEDUP_CAP {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+fn sent_dedup() -> &'static Mutex<SentDedup> {
+    static DEDUP: OnceLock<Mutex<SentDedup>> = OnceLock::new();
+    DEDUP.get_or_init(|| {
+        Mutex::new(SentDedup {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_dedup_for_tests() {
+    if let Ok(mut cache) = sent_dedup().lock() {
+        cache.map.clear();
+        cache.order.clear();
+    }
 }
 
 fn reply_engine_id(params: &Map<String, Value>, chat_id: &str) -> Option<String> {
@@ -525,18 +654,31 @@ fn reply_engine_id(params: &Map<String, Value>, chat_id: &str) -> Option<String>
 }
 
 /// messages.sendMessage: params {peer, message, random_id, reply_to}.
-/// Engine: message_send(chat, text, reply). Result is a TL Updates
-/// envelope {_: updates, updates: [updateNewMessage |
-/// updateNewChannelMessage], users, chats, date, seq} with seq (and the
-/// update pts, pts_count 1) from the connector counter starting at 1.
-/// random_id dedup (CONNECTOR-SEAM.md section 10.3): a repeat send with
-/// the same (chat, random_id) replays the stored envelope verbatim
-/// instead of sending twice. The map is process-global and unbounded,
-/// which is acceptable for the mock and must be replaced by engine-side
-/// idempotency for a real account. Web K processes Updates results of
-/// invokeApi directly (appMessagesManager sendMessage path), and also
-/// matches the optimistic bubble via the random_id echoed onto the TL
-/// message object here.
+/// Engine: message_send(chat, text, reply). Counters (forge spec):
+/// pts += 1 AND seq += 1 (separate counters). Result is a TL Updates
+/// envelope {_: updates, updates, users, chats, date, seq} with
+/// seq = seq counter, the new-message update carrying pts = pts
+/// counter with pts_count 1, and message.random_id echoing the
+/// validated params.random_id verbatim.
+///
+/// Pairing combo (verified against appMessagesManager, adjusting the
+/// spec's updateShortSentMessage element): updates =
+/// [updateMessageID{id, random_id} FIRST, updateNewMessage |
+/// updateNewChannelMessage{message, pts, pts_count:1}]. Code proof:
+/// onUpdateMessageId (:11504) is what sets pendingByMessageId from
+/// pendingByRandomId, letting checkPendingMessage finalize the
+/// optimistic bubble; an updateShortSentMessage INSIDE an envelope
+/// pairs nothing (apiUpdatesManager.processUpdateMessage has no case
+/// for it and no listener is registered for it), and a top-level
+/// updateShortSentMessage (:3494) synthesizes the same pair locally
+/// from the pending copy but carries no envelope seq. The JS mock
+/// bridge implements this identical combo.
+///
+/// random_id dedup (CONNECTOR-SEAM.md section 10.3): a repeat send
+/// with the same (chat, random_id) replays the stored envelope
+/// verbatim instead of sending twice. The map is process-global and
+/// bounded at 1024 FIFO-evict entries (forge spec); a real account
+/// must replace it with engine-side idempotency.
 pub fn messages_send_message(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
     let params = as_object(params)?;
     let peer = params
@@ -544,13 +686,10 @@ pub fn messages_send_message(engine: &dyn Engine, params: &Value) -> Result<Valu
         .ok_or_else(|| RpcError::bad_request_detail("PEER_ID_INVALID", "missing peer"))?;
     let dialog = resolve_peer(engine, peer)?;
     let text = req_str(params, &["message"], "MESSAGE_REQUIRED")?;
-    let random_id_value = params.get("random_id").cloned();
-    let random_key = random_id_value.as_ref().and_then(param_string);
-    if let Some(key) = &random_key {
-        if let Ok(map) = sent_dedup().lock() {
-            if let Some(previous) = map.get(&(dialog.chat_id.clone(), key.clone())) {
-                return Ok(previous.clone());
-            }
+    let (random_id, random_id_value) = validated_random_id(params)?;
+    if let Ok(cache) = sent_dedup().lock() {
+        if let Some(previous) = cache.map.get(&(dialog.chat_id.clone(), random_id)) {
+            return Ok(previous.clone());
         }
     }
     let reply_to_id = reply_engine_id(params, &dialog.chat_id);
@@ -573,13 +712,12 @@ pub fn messages_send_message(engine: &dyn Engine, params: &Value) -> Result<Valu
         .ok()
         .flatten()
         .unwrap_or_else(|| dialog.clone());
-    let seq = next_seq();
+    let (pts, seq) = bump_pts_and_seq();
     let mut tl_message = message_object(&sent, Some(&dialog_after));
-    if let Some(random_id) = &random_id_value {
-        if let Some(object) = tl_message.as_object_mut() {
-            object.insert("random_id".to_string(), random_id.clone());
-        }
+    if let Some(object) = tl_message.as_object_mut() {
+        object.insert("random_id".to_string(), random_id_value.clone());
     }
+    let sent_id = tl_message.get("id").cloned().unwrap_or_else(|| json!(0));
     let update_tag = if dialog_after.kind == "channel" {
         "updateNewChannelMessage"
     } else {
@@ -596,21 +734,26 @@ pub fn messages_send_message(engine: &dyn Engine, params: &Value) -> Result<Valu
     }
     let envelope = json!({
         "_": "updates",
-        "updates": [{
-            "_": update_tag,
-            "message": tl_message,
-            "pts": seq,
-            "pts_count": 1,
-        }],
+        "updates": [
+            {
+                "_": "updateMessageID",
+                "id": sent_id,
+                "random_id": random_id_value.clone(),
+            },
+            {
+                "_": update_tag,
+                "message": tl_message,
+                "pts": pts,
+                "pts_count": 1,
+            },
+        ],
         "users": users,
         "chats": chats,
         "date": (sent.at / 1000).max(0),
         "seq": seq,
     });
-    if let Some(key) = &random_key {
-        if let Ok(mut map) = sent_dedup().lock() {
-            map.insert((dialog.chat_id.clone(), key.clone()), envelope.clone());
-        }
+    if let Ok(mut cache) = sent_dedup().lock() {
+        cache.insert((dialog.chat_id.clone(), random_id), envelope.clone());
     }
     Ok(envelope)
 }
@@ -618,22 +761,88 @@ pub fn messages_send_message(engine: &dyn Engine, params: &Value) -> Result<Valu
 /// updates.getState: no params, no error (Web K retries on error, so this
 /// must never fail). Result is TL updates.state
 /// (webk/src/layer.d.ts:4234: pts, qts, date, seq, unread_count - all
-/// numbers): pts and seq are the current connector seq (see current_seq,
-/// shared with sendMessage/readHistory), qts is 0 (no private-update
-/// queue), date is now, unread_count sums the engine dialogs' unread
-/// counts (0 when the engine cannot list dialogs).
+/// numbers): pts and seq are the SEPARATE connector counters (pts
+/// advances on send/readHistory, seq only on send), qts is 0 (no
+/// private-update queue), date is now, unread_count sums the engine
+/// dialogs' unread counts (0 when the engine cannot list dialogs).
 pub fn updates_get_state(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    let pts = current_pts();
     let seq = current_seq();
     let unread_count: u64 = all_dialogs(engine)
         .map(|dialogs| dialogs.iter().map(|dialog| u64::from(dialog.unread)).sum())
         .unwrap_or(0);
     Ok(json!({
         "_": "updates.state",
-        "pts": seq,
+        "pts": pts,
         "qts": 0,
         "date": now_sec(),
         "seq": seq,
         "unread_count": unread_count,
+    }))
+}
+
+/// updates.getDifference: params {pts, date, qts, ...} (layer.d.ts:20554).
+/// Empty difference (forge spec): no new messages/other updates. The
+/// state pts is max(req pts, current pts) with the pts counter bumped
+/// to req when req is ahead (bump_pts_to_at_least); seq is the current
+/// seq counter, qts 0, unread_count 0. Both state and
+/// intermediate_state carry the same state object: layer.d.ts:4256
+/// updates.difference reads .state and apiUpdatesManager:480 selects
+/// .state for a non-slice difference (intermediate_state is the
+/// differenceSlice field, :4266), so a difference with only
+/// intermediate_state would crash its nextState.seq read. The
+/// new_update_ids/deleted_update_ids keys are spec extras (ignored by
+/// Web K); new_encrypted_messages is the remaining layer field.
+pub fn updates_get_difference(_engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let req_pts = opt_i64(params, &["pts"]).unwrap_or(0).max(0) as u64;
+    let pts = bump_pts_to_at_least(req_pts);
+    let state = json!({
+        "_": "updates.state",
+        "pts": pts,
+        "qts": 0,
+        "date": now_sec(),
+        "seq": current_seq(),
+        "unread_count": 0,
+    });
+    Ok(json!({
+        "_": "updates.difference",
+        "new_messages": [],
+        "new_encrypted_messages": [],
+        "new_update_ids": [],
+        "deleted_update_ids": [],
+        "other_updates": [],
+        "chats": [],
+        "users": [],
+        "state": state.clone(),
+        "intermediate_state": state,
+    }))
+}
+
+/// updates.getChannelDifference (and its channels.getDifference alias):
+/// params {channel, filter, pts, limit} (layer.d.ts:20988). Empty
+/// channel difference per layer.d.ts:6245: updates.channelDifference
+/// with pFlags.final true (terminates apiUpdatesManager:598 recursion
+/// on !final), empty arrays, and pts echoing the request pts (falling
+/// back to the account pts counter when absent/invalid; there is no
+/// per-channel counter in the mock). The channel/filter params are
+/// accepted and ignored: the mock has no pending channel updates.
+pub fn updates_get_channel_difference(
+    _engine: &dyn Engine,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let pts = opt_i64(params, &["pts"])
+        .map(|req| req.max(0) as u64)
+        .unwrap_or_else(current_pts);
+    Ok(json!({
+        "_": "updates.channelDifference",
+        "pFlags": {"final": true},
+        "pts": pts,
+        "new_messages": [],
+        "other_updates": [],
+        "chats": [],
+        "users": [],
     }))
 }
 
@@ -853,7 +1062,19 @@ pub fn channels_get_full_channel(engine: &dyn Engine, params: &Value) -> Result<
     let channel = params
         .get("channel")
         .ok_or_else(|| RpcError::bad_request_detail("CHANNEL_INVALID", "missing channel"))?;
-    let dialog = resolve_peer(engine, channel)?;
+    // TL param here is InputChannel (layer.d.ts:6175), not an InputPeer;
+    // strict resolve_peer only takes inputPeerChannel, so translate the
+    // fields verbatim (hash still checked against the minted value).
+    let channel_owned = if channel.get("_").and_then(Value::as_str) == Some("inputChannel") {
+        json!({
+            "_": "inputPeerChannel",
+            "channel_id": channel.get("channel_id").cloned().unwrap_or(Value::Null),
+            "access_hash": channel.get("access_hash").cloned().unwrap_or(Value::Null),
+        })
+    } else {
+        channel.clone()
+    };
+    let dialog = resolve_peer(engine, &channel_owned)?;
     if dialog.kind != "channel" {
         return Err(RpcError::bad_request_detail(
             "CHANNEL_INVALID",
@@ -886,7 +1107,8 @@ pub fn messages_get_full_chat(engine: &dyn Engine, params: &Value) -> Result<Val
         .get("chat_id")
         .and_then(parse_i64_value)
         .ok_or_else(|| RpcError::bad_request_detail("CHAT_ID_INVALID", "missing chat_id"))?;
-    let peer = json!({"_": "peerChat", "chat_id": chat_id});
+    // Strict resolve_peer takes inputPeerChat (not the output peerChat).
+    let peer = json!({"_": "inputPeerChat", "chat_id": chat_id});
     let dialog = resolve_peer(engine, &peer)?;
     if dialog.kind != "group" {
         return Err(RpcError::bad_request_detail(

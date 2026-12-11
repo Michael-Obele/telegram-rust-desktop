@@ -36,7 +36,7 @@ Modes.noWorker loopback), then:
   hook is realm-agnostic.
 
 "Drop-in" done-when (checkable): given a newer upstream pin, (a) connector commits replay with
-conflicts ONLY in the two touchpoint files, (b) scripts/webk-surface-diff.sh output lists every
+conflicts ONLY in the three touchpoint files, (b) scripts/webk-surface-diff.sh output lists every
 added/removed TL method, (c) Rust contract tests + Web K smoke (login -> dialogs -> history ->
 send round-trip on mock) pass. If (a) ever fails outside touchpoints, the plan has failed loudly,
 not silently — that is the permanence mechanism.
@@ -50,10 +50,12 @@ NEW files (upstream never touches these):
 - connector/ (repo root) — Rust-side registry/fixtures live with src-tauri; fixtures JSON shared
   with the JS smoke harness.
 
-Edited upstream files (exactly two functions):
+Edited upstream files (three small functions — grown from two by forge fix 2026-12-11):
 - webk/src/lib/appManagers/apiManager.ts — getNetworker early-return when connector enabled
   (VITE_CONNECTOR env, default off; plain upstream web build unchanged).
 - webk/src/lib/apiManagerProxy.ts — registerWorker Tauri/in-process branch.
+- webk/src/config/state.ts — connector builds seed phone auth (authStateSignIn) instead of the
+  desktop QR default; one conditional, inert without the connector flag.
 
 ## Rust connector design
 
@@ -82,7 +84,7 @@ Edited upstream files (exactly two functions):
   repo reproduces those commits on a fresh clone (scripts/webk-fork-init.sh).
   scripts/webk-fork-init.sh reproduces webk/ from upstream at the pin for a fresh clone.
 - scripts/webk-sync.sh: fetch upstream master, merge into connector branch, print conflict files;
-  FAILS if any conflict file is outside the touchpoint allowlist (the two edited files).
+  FAILS if any conflict file is outside the touchpoint allowlist (the three edited files).
 - scripts/webk-surface-diff.sh <old-pin> <new-pin>: diffs the invokeApi method set between pins;
   output is the connector worklist (added methods to implement, removed methods to delete rows for).
 - Contract fixtures connector/fixtures/<method>.json: request params + required response shape

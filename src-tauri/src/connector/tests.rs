@@ -10,10 +10,11 @@
 //! RpcError and its serialized shape contains expect_keys.
 
 use super::builders::*;
-use super::{RpcError, dispatch, registered_methods, reset_seq_for_tests};
+use super::handlers::reset_dedup_for_tests;
+use super::{RpcError, dispatch, map_engine_error, registered_methods, reset_seq_for_tests};
 use crate::engine::{Engine, MockEngine, SPIKE_CHAT_ID};
 use crate::secrets::InMemorySecretStore;
-use crate::types::AuthState;
+use crate::types::{AuthState, EngineError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -67,6 +68,15 @@ fn send_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Poison-tolerant lock: a panicking counter test must not cascade
+/// PoisonError failures into every later lock-taking test.
+fn lock_send() -> std::sync::MutexGuard<'static, ()> {
+    match send_lock().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Fixture {
     method: String,
@@ -92,9 +102,13 @@ fn load_fixture(method: &str) -> Fixture {
 
 #[test]
 fn fixtures_cover_registry_and_dispatch_shapes() {
-    let _guard = send_lock().lock().expect("send lock");
+    let _guard = lock_send();
     let methods = registered_methods();
-    assert_eq!(methods.len(), 20, "registry size (batch 1: 8, C4: +3, C4-open: +9)");
+    assert_eq!(
+        methods.len(),
+        24,
+        "registry size (batch 1: 8, C4: +3, C4-open: +9, forge fix: +4)"
+    );
     // No missing or stray fixture files.
     let mut stems: HashSet<String> = HashSet::new();
     for entry in std::fs::read_dir(fixture_dir()).expect("fixture dir") {
@@ -212,14 +226,15 @@ fn peer_id_determinism_and_namespaces() {
         .dialog_get("c-news")
         .expect("get")
         .expect("news dialog");
-    let resolved = resolve_peer(&engine, &peer_object_for_dialog(&news)).expect("resolve news");
+    let resolved = resolve_peer(&engine, &input_peer_for_dialog(&news)).expect("resolve news");
     assert_eq!(resolved.chat_id, "c-news");
 }
 
 #[test]
 fn send_message_envelope_shape_and_seq() {
-    let _guard = send_lock().lock().expect("send lock");
+    let _guard = lock_send();
     reset_seq_for_tests();
+    reset_dedup_for_tests();
     let engine = engine_for_setup("ready");
     let alice = engine
         .dialog_get("c-alice")
@@ -233,11 +248,20 @@ fn send_message_envelope_shape_and_seq() {
     )
     .expect("send first");
     assert_eq!(first["_"], "updates");
-    assert_eq!(first["seq"], 1, "connector counter starts at 1");
-    assert_eq!(first["updates"][0]["_"], "updateNewMessage");
-    assert_eq!(first["updates"][0]["pts"], 1);
-    assert_eq!(first["updates"][0]["pts_count"], 1);
-    let tl_message = &first["updates"][0]["message"];
+    assert_eq!(first["seq"], 1, "connector seq counter starts at 1");
+    assert_eq!(first["updates"].as_array().expect("updates").len(), 2);
+    // Pairing combo: updateMessageID FIRST (onUpdateMessageId sets
+    // pendingByMessageId), then the new-message update carrying pts.
+    assert_eq!(first["updates"][0]["_"], "updateMessageID");
+    assert_eq!(first["updates"][0]["random_id"], 777001);
+    assert_eq!(first["updates"][1]["_"], "updateNewMessage");
+    assert_eq!(first["updates"][1]["pts"], 1, "pts counter starts at 1");
+    assert_eq!(first["updates"][1]["pts_count"], 1);
+    let tl_message = &first["updates"][1]["message"];
+    assert_eq!(
+        first["updates"][0]["id"], tl_message["id"],
+        "updateMessageID id is the served message id"
+    );
     assert_eq!(tl_message["message"], "hello envelope");
     assert_eq!(tl_message["pFlags"]["out"], true);
     assert_eq!(tl_message["random_id"], 777001);
@@ -252,7 +276,7 @@ fn send_message_envelope_shape_and_seq() {
     )
     .expect("send second");
     assert_eq!(second["seq"], 2);
-    assert_eq!(second["updates"][0]["pts"], 2);
+    assert_eq!(second["updates"][1]["pts"], 2);
 
     // Dedup: same (chat, random_id) replays the stored envelope.
     let replay = dispatch(
@@ -265,41 +289,53 @@ fn send_message_envelope_shape_and_seq() {
 }
 
 #[test]
-fn get_password_mock_shape_has_no_password() {
-    // MockEngine reports engine_info.kind == "mock", so the handler must
-    // return the JS-mock no-password shape: pFlags WITHOUT has_password
-    // (layer.d.ts AccountPassword: has_password is an optional pFlag),
-    // Unknown algos, 32 zero secure_random bytes. Web K skips its 2FA
-    // SRP card on exactly this shape in spike mode.
+fn get_password_parseable_shape() {
+    // Forge spec: ONE parseable shape for every engine incl. mock
+    // (layer.d.ts:5513 AccountPassword): has_password true, SHA256-PBKDF2
+    // ModPow algos with salt1/salt2 byte arrays, srp_id 0, hint "".
+    // srp_B is 256-byte BE(2) (srp.ts:62 requires 248..=256; a [0]
+    // placeholder would throw in computeSRP before checkPassword).
     let engine = engine_for_setup("wait_password");
-    assert_eq!(engine.engine_info().expect("info").kind, "mock");
     let value = dispatch(&engine, "account.getPassword", json!({})).expect("getPassword");
     assert_eq!(value["_"], "account.password");
-    assert!(
-        value["pFlags"].get("has_password").is_none(),
-        "mock shape must omit has_password: {value}"
-    );
-    assert_eq!(value["new_algo"], json!({"_": "passwordKdfAlgoUnknown"}));
+    assert_eq!(value["pFlags"]["has_password"], true);
+    let algo = &value["current_algo"];
     assert_eq!(
-        value["new_secure_algo"],
-        json!({"_": "securePasswordKdfAlgoUnknown"})
+        algo["_"],
+        "passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow"
+    );
+    assert_eq!(algo["salt1"].as_array().expect("salt1").len(), 32);
+    assert_eq!(algo["salt2"].as_array().expect("salt2").len(), 32);
+    assert_eq!(algo["g"], 3);
+    assert_eq!(algo["p"].as_array().expect("p").len(), 256);
+    let srp_b = value["srp_B"].as_array().expect("srp_B");
+    assert_eq!(srp_b.len(), 256);
+    assert_eq!(srp_b[255], Value::from(2));
+    assert_eq!(value["srp_id"], 0);
+    assert_eq!(value["hint"], "");
+    assert_eq!(value["new_algo"], *algo, "new_algo is the same kdf algo");
+    assert_eq!(
+        value["new_secure_algo"]["_"],
+        "securePasswordKdfAlgoPBKDF2HMACSHA512iter100000"
     );
     assert_eq!(
-        value["secure_random"],
-        Value::Array(vec![Value::from(0); 32]),
-        "mock secure_random is 32 zero bytes (JS mock Uint8Array(32))"
+        value["new_secure_algo"]["salt"]
+            .as_array()
+            .expect("secure salt")
+            .len(),
+        32
     );
-    assert!(value.get("current_algo").is_none());
-    assert!(value.get("srp_B").is_none());
+    assert_eq!(
+        value["secure_random"].as_array().expect("secure_random").len(),
+        32
+    );
 }
 
 #[test]
 fn password_algo_real_path_params_pass_srp_shape_checks() {
-    // The non-mock (real/TDLib) branch of account_get_password keeps the
-    // full SRP parameter set: known DH prime (256 bytes), g=3, 32-byte
-    // salts -- the checks webk srp.ts computeSRP performs on shape.
-    // Exercised directly on the builder since MockEngine always takes
-    // the mock branch above.
+    // account_get_password keeps the full SRP parameter set: known DH
+    // prime (256 bytes), g=3, 32-byte salts -- the checks webk srp.ts
+    // computeSRP performs on shape. Exercised directly on the builder.
     let algo = crate::connector::handlers::password_algo();
     assert_eq!(
         algo["_"],
@@ -312,8 +348,9 @@ fn password_algo_real_path_params_pass_srp_shape_checks() {
 }
 
 #[test]
-fn sign_in_wrong_code_then_password_needed() {
+fn sign_in_wrong_code_then_mock_authorization() {
     let engine = engine_for_setup("wait_code");
+    assert_eq!(engine.engine_info().expect("info").kind, "mock");
     let wrong = dispatch(
         &engine,
         "auth.signIn",
@@ -323,14 +360,16 @@ fn sign_in_wrong_code_then_password_needed() {
     assert_eq!(wrong.code, 400);
     assert_eq!(wrong.error_type(), "PHONE_CODE_INVALID");
 
+    // Forge spec: correct code on the MOCK engine returns
+    // auth.authorization directly (no 401 SESSION_PASSWORD_NEEDED).
     let right = dispatch(
         &engine,
         "auth.signIn",
         json!({"phone_number": TEST_PHONE, "phone_code_hash": "x", "phone_code": "12345"}),
     )
-    .expect_err("correct mock code must route to the password step");
-    assert_eq!(right.code, 401);
-    assert_eq!(right.error_type(), "SESSION_PASSWORD_NEEDED");
+    .expect("correct mock code returns authorization directly");
+    assert_eq!(right["_"], "auth.authorization");
+    assert_eq!(right["user"]["pFlags"]["self"], true);
 }
 
 #[test]
@@ -347,7 +386,10 @@ fn get_history_pages_in_tl_descending_order() {
         json!({"peer": peer.clone(), "offset_id": 0, "limit": 2}),
     )
     .expect("first page");
-    assert_eq!(first["_"], "messages.messages");
+    // More remain below a 2-message page of 60: slice with total count.
+    assert_eq!(first["_"], "messages.messagesSlice");
+    assert_eq!(first["count"], 60);
+    assert_eq!(first["topics"], json!([]));
     let first_ids: Vec<i64> = first["messages"]
         .as_array()
         .expect("messages")
@@ -358,7 +400,7 @@ fn get_history_pages_in_tl_descending_order() {
     let second = dispatch(
         &engine,
         "messages.getHistory",
-        json!({"peer": peer, "offset_id": 59, "limit": 2}),
+        json!({"peer": peer.clone(), "offset_id": 59, "limit": 2}),
     )
     .expect("second page");
     let second_ids: Vec<i64> = second["messages"]
@@ -368,6 +410,38 @@ fn get_history_pages_in_tl_descending_order() {
         .map(|m| m["id"].as_i64().expect("id"))
         .collect();
     assert_eq!(second_ids, vec![58, 57]);
+    assert_eq!(second["_"], "messages.messagesSlice");
+    assert_eq!(second["count"], 58, "matching below offset 59");
+    // add_offset skips newest-first entries of the matching set.
+    let skipped = dispatch(
+        &engine,
+        "messages.getHistory",
+        json!({"peer": peer.clone(), "offset_id": 0, "add_offset": 1, "limit": 2}),
+    )
+    .expect("add_offset page");
+    let skipped_ids: Vec<i64> = skipped["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(skipped_ids, vec![59, 58], "add_offset=1 skips id 60");
+    assert_eq!(skipped["count"], 60);
+    // Final page (nothing below): plain messages.messages, no count.
+    let tail = dispatch(
+        &engine,
+        "messages.getHistory",
+        json!({"peer": peer.clone(), "offset_id": 3, "limit": 10}),
+    )
+    .expect("tail page");
+    assert_eq!(tail["_"], "messages.messages");
+    let tail_ids: Vec<i64> = tail["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(tail_ids, vec![2, 1]);
     // Spike chat sanity: newest generated id is 10000 without storing it.
     let spike = engine
         .dialog_get(SPIKE_CHAT_ID)
@@ -395,8 +469,9 @@ fn rpc_error_serializes_both_shapes() {
 
 #[test]
 fn updates_get_state_shape_and_pts_tracks_connector_seq() {
-    let _guard = send_lock().lock().expect("send lock");
+    let _guard = lock_send();
     reset_seq_for_tests();
+    reset_dedup_for_tests();
     let engine = engine_for_setup("ready");
     let expected_unread: u64 = engine
         .dialogs_load("all")
@@ -600,7 +675,7 @@ fn get_full_channel_and_full_chat_shapes() {
     let news = dispatch(
         &engine,
         "channels.getFullChannel",
-        json!({"channel": {"_": "inputChannel", "channel_id": channel_id_for_chat("c-news"), "access_hash": 0}}),
+        json!({"channel": {"_": "inputChannel", "channel_id": channel_id_for_chat("c-news"), "access_hash": minted_access_hash("channel", "c-news")}}),
     )
     .expect("getFullChannel news");
     assert_eq!(news["_"], "messages.chatFull");
@@ -635,7 +710,7 @@ fn get_full_channel_and_full_chat_shapes() {
     let wrong = dispatch(
         &engine,
         "channels.getFullChannel",
-        json!({"channel": {"_": "inputPeerUser", "user_id": user_id_for_chat("c-alice"), "access_hash": 0}}),
+        json!({"channel": {"_": "inputPeerUser", "user_id": user_id_for_chat("c-alice"), "access_hash": minted_access_hash("user", "c-alice")}}),
     )
     .expect_err("user dialog is not a channel");
     assert_eq!(wrong.error_type(), "CHANNEL_INVALID");
@@ -658,4 +733,379 @@ fn get_peer_settings_shape() {
     assert_eq!(value["settings"], json!({"_": "peerSettings", "pFlags": {}}));
     assert_eq!(value["users"][0]["_"], "user");
     assert_eq!(value["chats"], json!([]));
+}
+
+#[test]
+fn pts_and_seq_are_separate_counters() {
+    // Forge spec: sendMessage bumps pts AND seq; readHistory bumps pts
+    // ONLY; getState reports the two counters independently.
+    let _guard = lock_send();
+    reset_seq_for_tests();
+    reset_dedup_for_tests();
+    let engine = engine_for_setup("ready");
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let peer = input_peer_for_dialog(&alice);
+    let sent = dispatch(
+        &engine,
+        "messages.sendMessage",
+        json!({"peer": peer.clone(), "message": "counter one", "random_id": 881001}),
+    )
+    .expect("send one");
+    assert_eq!(sent["seq"], 1);
+    assert_eq!(sent["updates"][1]["pts"], 1);
+
+    let read = dispatch(
+        &engine,
+        "messages.readHistory",
+        json!({"peer": peer.clone(), "max_id": 60}),
+    )
+    .expect("readHistory");
+    assert_eq!(read["_"], "messages.affectedMessages");
+    assert_eq!(read["pts"], 2, "readHistory bumps pts only");
+    assert_eq!(read["pts_count"], 1);
+    assert_eq!(read["offset"], 0);
+
+    let state = dispatch(&engine, "updates.getState", json!({})).expect("getState");
+    assert_eq!(state["pts"], 2);
+    assert_eq!(state["seq"], 1, "seq untouched by readHistory");
+
+    let sent2 = dispatch(
+        &engine,
+        "messages.sendMessage",
+        json!({"peer": peer, "message": "counter two", "random_id": 881002}),
+    )
+    .expect("send two");
+    assert_eq!(sent2["seq"], 2);
+    assert_eq!(sent2["updates"][1]["pts"], 3);
+}
+
+#[test]
+fn get_difference_empty_state_and_pts_bump() {
+    // Empty updates.difference; state pts = max(req, current) with the
+    // counter bumped to req when ahead; .state AND .intermediate_state
+    // both present (apiUpdatesManager:480 reads .state for _=difference).
+    let _guard = lock_send();
+    reset_seq_for_tests();
+    reset_dedup_for_tests();
+    let engine = engine_for_setup("ready");
+    let empty = dispatch(
+        &engine,
+        "updates.getDifference",
+        json!({"pts": 0, "date": 0, "qts": -1}),
+    )
+    .expect("getDifference 0");
+    assert_eq!(empty["_"], "updates.difference");
+    assert_eq!(empty["new_messages"], json!([]));
+    assert_eq!(empty["new_update_ids"], json!([]));
+    assert_eq!(empty["deleted_update_ids"], json!([]));
+    assert_eq!(empty["other_updates"], json!([]));
+    assert_eq!(empty["chats"], json!([]));
+    assert_eq!(empty["users"], json!([]));
+    assert_eq!(empty["state"], empty["intermediate_state"]);
+    assert_eq!(empty["state"]["_"], "updates.state");
+    assert_eq!(empty["state"]["pts"], 0);
+    assert_eq!(empty["state"]["seq"], 0);
+    assert_eq!(empty["state"]["qts"], 0);
+    assert_eq!(empty["state"]["unread_count"], 0);
+    assert!(empty["state"]["date"].as_i64().expect("date") > 0);
+
+    let ahead = dispatch(
+        &engine,
+        "updates.getDifference",
+        json!({"pts": 41, "date": 0, "qts": -1}),
+    )
+    .expect("getDifference 41");
+    assert_eq!(ahead["state"]["pts"], 41, "counter bumped to req");
+
+    let behind = dispatch(
+        &engine,
+        "updates.getDifference",
+        json!({"pts": 5, "date": 0, "qts": -1}),
+    )
+    .expect("getDifference 5");
+    assert_eq!(behind["state"]["pts"], 41, "pts never moves backwards");
+    assert_eq!(behind["state"]["seq"], 0, "getDifference does not bump seq");
+
+    let state = dispatch(&engine, "updates.getState", json!({})).expect("getState");
+    assert_eq!(state["pts"], 41, "getState sees the bumped pts counter");
+}
+
+#[test]
+fn get_channel_difference_empty_final_both_names() {
+    // Empty channelDifference per layer.d.ts:6245, final=true so
+    // apiUpdatesManager does not recurse; pts echoes the request.
+    let engine = engine_for_setup("ready");
+    for method in ["updates.getChannelDifference", "channels.getDifference"] {
+        let value = dispatch(
+            &engine,
+            method,
+            json!({"channel": {"_": "inputChannel", "channel_id": channel_id_for_chat("c-news"), "access_hash": minted_access_hash("channel", "c-news")}, "filter": {"_": "channelMessagesFilterEmpty"}, "pts": 7, "limit": 1000}),
+        )
+        .unwrap_or_else(|err| panic!("{method}: {err}"));
+        assert_eq!(value["_"], "updates.channelDifference", "{method}");
+        assert_eq!(value["pFlags"]["final"], true, "{method}");
+        assert_eq!(value["pts"], 7, "{method}");
+        assert_eq!(value["new_messages"], json!([]));
+        assert_eq!(value["other_updates"], json!([]));
+        assert_eq!(value["chats"], json!([]));
+        assert_eq!(value["users"], json!([]));
+    }
+}
+
+#[test]
+fn check_password_drives_engine_and_is_idempotent() {
+    // Accept any proof: wait_password submits to the engine -> Ready;
+    // a repeat call on Ready returns authorization without submitting.
+    let engine = engine_for_setup("wait_password");
+    let proof = json!({"password": {"_": "inputCheckPasswordSRP", "srp_id": 0, "A": [2], "M1": [3]}});
+    let first = dispatch(&engine, "auth.checkPassword", proof.clone()).expect("checkPassword");
+    assert_eq!(first["_"], "auth.authorization");
+    assert_eq!(first["user"]["pFlags"]["self"], true);
+    assert_eq!(
+        engine.auth_state_get().expect("state"),
+        AuthState::Ready,
+        "engine driven wait_password -> ready"
+    );
+    let second = dispatch(&engine, "auth.checkPassword", proof).expect("checkPassword again");
+    assert_eq!(second["_"], "auth.authorization", "idempotent on ready");
+
+    let err = dispatch(&engine_for_setup("wait_code"), "auth.checkPassword", json!({"password": {}}))
+        .expect_err("checkPassword before password step must fail");
+    assert_eq!(err.code, 400);
+    assert_eq!(err.error_type(), "AUTH_NOT_READY");
+}
+
+#[test]
+fn resolve_peer_strict() {
+    // STRICT (forge spec): object only, tags inputPeerUser/inputPeerChat/
+    // inputPeerChannel/inputUserSelf (+inputPeerSelf), integral ids,
+    // minted access_hash for user/channel. Everything else is 400.
+    let engine = engine_for_setup("ready");
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let good = input_peer_for_dialog(&alice);
+    assert_eq!(
+        resolve_peer(&engine, &good).expect("good peer").chat_id,
+        "c-alice"
+    );
+    let cases: Vec<Value> = vec![
+        json!(user_id_for_chat("c-alice")), // bare number
+        json!("c-alice"),                   // bare engine chat string
+        json!(peer_object_for_dialog(&alice)), // output peer tag
+        json!({"_": "inputPeerEmpty"}),
+        json!({"_": "inputUser", "user_id": user_id_for_chat("c-alice"), "access_hash": minted_access_hash("user", "c-alice")}),
+        json!({"_": "inputPeerUser", "user_id": user_id_for_chat("c-alice")}), // no access_hash
+        json!({"_": "inputPeerUser", "user_id": user_id_for_chat("c-alice"), "access_hash": minted_access_hash("user", "c-alice") + 1}),
+        json!({"_": "inputPeerUser", "user_id": 1.5, "access_hash": minted_access_hash("user", "c-alice")}),
+        json!({"_": "inputPeerUser", "user_id": "1160034779", "access_hash": minted_access_hash("user", "c-alice")}),
+        json!({"_": "inputPeerChat", "chat_id": user_id_for_chat("c-alice")}), // user id as chat
+        json!({"_": "inputPeerChannel", "channel_id": channel_id_for_chat("c-news"), "access_hash": 0}),
+    ];
+    for case in cases {
+        let err = resolve_peer(&engine, &case).expect_err("strict peer must reject");
+        assert_eq!(err.code, 400, "case {case}");
+        assert_eq!(err.error_type(), "PEER_ID_INVALID", "case {case}");
+    }
+    // Self tags resolve to the synthetic self dialog (minted self id).
+    for tag in ["inputUserSelf", "inputPeerSelf"] {
+        let resolved = resolve_peer(&engine, &json!({"_": tag})).expect("self resolves");
+        assert_eq!(resolved.chat_id, "self");
+        assert_eq!(user_id_for_chat(&resolved.chat_id), self_user_id());
+    }
+}
+
+#[test]
+fn get_users_cap_and_integral_ids() {
+    let engine = engine_for_setup("ready");
+    let too_many: Vec<Value> = (0..101).map(|_| json!({"_": "inputUserSelf"})).collect();
+    let err = dispatch(&engine, "users.getUsers", json!({"id": too_many}))
+        .expect_err("101 ids must fail");
+    assert_eq!(err.code, 400);
+    let exactly: Vec<Value> = (0..100).map(|_| json!({"_": "inputUserSelf"})).collect();
+    let ok = dispatch(&engine, "users.getUsers", json!({"id": exactly})).expect("100 ids ok");
+    assert_eq!(ok.as_array().expect("array").len(), 100);
+    for bad_id in [
+        json!({"_": "inputUser", "user_id": 1.5, "access_hash": 0}),
+        json!({"_": "inputUser", "user_id": "123", "access_hash": 0}),
+        json!(2.5),
+    ] {
+        let err = dispatch(&engine, "users.getUsers", json!({"id": [bad_id.clone()]}))
+            .expect_err("non-integral id must fail");
+        assert_eq!(err.code, 400, "bad id {bad_id}");
+        assert_eq!(err.error_type(), "USER_ID_INVALID", "bad id {bad_id}");
+    }
+}
+
+#[test]
+fn parse_i64_integral_only() {
+    assert_eq!(parse_i64_value(&json!(5)), Some(5));
+    assert_eq!(parse_i64_value(&json!(-5)), Some(-5));
+    assert_eq!(parse_i64_value(&json!(i64::MAX)), Some(i64::MAX));
+    assert_eq!(parse_i64_value(&json!(u64::MAX)), None, "overflow rejected");
+    assert_eq!(parse_i64_value(&json!(5.0)), None, "floats rejected");
+    assert_eq!(parse_i64_value(&json!(5.5)), None);
+    assert_eq!(parse_i64_value(&json!("5")), None, "strings rejected");
+    assert_eq!(parse_i64_value(&Value::Null), None);
+    assert_eq!(parse_i64_value(&Value::Bool(true)), None);
+}
+
+#[test]
+fn rpc_error_truncation_and_keychain_generic() {
+    let err = RpcError::new(400, "x".repeat(200));
+    assert_eq!(err.message.chars().count(), 64, "error echoes truncated to 64");
+    let mapped = map_engine_error(
+        EngineError::keychain_unavailable(
+            "secret path /home/node/.config/secret-store.db must not echo",
+        ),
+        None,
+    );
+    assert_eq!(mapped.error_type(), "KEYCHAIN_UNAVAILABLE");
+    assert!(
+        mapped.message.contains("keychain unavailable"),
+        "fixed generic message: {}",
+        mapped.message
+    );
+    assert!(!mapped.message.contains("secret"), "no engine detail echoed");
+    assert!(mapped.message.chars().count() <= 64);
+}
+
+#[test]
+fn send_message_random_id_validation() {
+    // Integral i64 required; floats/strings(non-numeric)/missing are
+    // 400. A decimal string (Web K randomLong() form) is accepted and
+    // echoed verbatim, and dedups against its numeric form.
+    let _guard = lock_send();
+    reset_seq_for_tests();
+    reset_dedup_for_tests();
+    let engine = engine_for_setup("ready");
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let peer = input_peer_for_dialog(&alice);
+    for bad in [json!(1.5), json!("abc"), json!(true), json!([1])] {
+        let err = dispatch(
+            &engine,
+            "messages.sendMessage",
+            json!({"peer": peer.clone(), "message": "x", "random_id": bad.clone()}),
+        )
+        .expect_err("bad random_id must fail");
+        assert_eq!(err.code, 400, "random_id {bad}");
+        assert_eq!(err.error_type(), "RANDOM_ID_INVALID", "random_id {bad}");
+    }
+    let missing = dispatch(
+        &engine,
+        "messages.sendMessage",
+        json!({"peer": peer.clone(), "message": "x"}),
+    )
+    .expect_err("missing random_id must fail");
+    assert_eq!(missing.error_type(), "RANDOM_ID_INVALID");
+
+    let sent = dispatch(
+        &engine,
+        "messages.sendMessage",
+        json!({"peer": peer.clone(), "message": "string random", "random_id": "881777001"}),
+    )
+    .expect("decimal-string random_id accepted (randomLong form)");
+    assert_eq!(sent["updates"][0]["random_id"], "881777001");
+    assert_eq!(sent["updates"][1]["message"]["random_id"], "881777001");
+    let replay = dispatch(
+        &engine,
+        "messages.sendMessage",
+        json!({"peer": peer, "message": "string random", "random_id": 881777001}),
+    )
+    .expect("numeric replay dedups by i64 value");
+    assert_eq!(replay, sent);
+}
+
+#[test]
+fn send_dedup_bounded_fifo_1024() {
+    // 1025 distinct sends evict the first entry (FIFO cap 1024); the
+    // last entry still replays verbatim.
+    let _guard = lock_send();
+    reset_seq_for_tests();
+    reset_dedup_for_tests();
+    let engine = engine_for_setup("ready");
+    let alice = engine
+        .dialog_get("c-alice")
+        .expect("get")
+        .expect("alice dialog");
+    let peer = input_peer_for_dialog(&alice);
+    let send = |random_id: i64| {
+        dispatch(
+            &engine,
+            "messages.sendMessage",
+            json!({"peer": peer.clone(), "message": "dedup flood", "random_id": random_id}),
+        )
+        .expect("send")
+    };
+    let first = send(990_000_001);
+    let mut last = first.clone();
+    for i in 2..=1025_i64 {
+        last = send(990_000_000 + i);
+    }
+    let replay_first = send(990_000_001);
+    assert_ne!(replay_first, first, "oldest entry evicted at cap 1024");
+    let replay_last = send(990_000_000 + 1025);
+    assert_eq!(replay_last, last, "newest entry still replayed verbatim");
+}
+
+#[test]
+fn get_dialogs_limit_offset_slice() {
+    // limit/offset_id honored: truncated page is dialogsSlice{count}.
+    let engine = engine_for_setup("ready");
+    let total: i64 = engine
+        .dialogs_load("all")
+        .expect("dialogs")
+        .iter()
+        .filter(|d| !d.archived)
+        .count() as i64;
+    let empty_peer = json!({"_": "inputPeerEmpty"});
+    let page1 = dispatch(
+        &engine,
+        "messages.getDialogs",
+        json!({"folder_id": 0, "offset_date": 0, "offset_id": 0, "offset_peer": empty_peer.clone(), "limit": 2, "hash": 0}),
+    )
+    .expect("dialogs page1");
+    assert_eq!(page1["_"], "messages.dialogsSlice");
+    assert_eq!(page1["count"], total);
+    assert_eq!(page1["dialogs"].as_array().expect("dialogs").len(), 2);
+    let cursor = page1["dialogs"][1]["top_message"]
+        .as_i64()
+        .expect("cursor top_message");
+    // Real Web K sends the cursor dialog's own peer as offset_peer
+    // (top_message ids collide across mock dialogs, so the peer is
+    // what disambiguates the anchor).
+    let cursor_peer_out = page1["dialogs"][1]["peer"].clone();
+    let cursor_dialog = engine
+        .dialogs_load("all")
+        .expect("dialogs")
+        .into_iter()
+        .find(|d| peer_object_for_dialog(d) == cursor_peer_out)
+        .expect("cursor dialog");
+    let page2 = dispatch(
+        &engine,
+        "messages.getDialogs",
+        json!({"folder_id": 0, "offset_date": 0, "offset_id": cursor, "offset_peer": input_peer_for_dialog(&cursor_dialog), "limit": 2, "hash": 0}),
+    )
+    .expect("dialogs page2");
+    assert_eq!(page2["_"], "messages.dialogsSlice");
+    assert_eq!(page2["dialogs"].as_array().expect("dialogs").len(), 2);
+    assert_ne!(
+        page2["dialogs"][0]["peer"], cursor_peer_out,
+        "page2 starts after the cursor dialog"
+    );
+    let all = dispatch(
+        &engine,
+        "messages.getDialogs",
+        json!({"folder_id": 0, "offset_date": 0, "offset_id": 0, "offset_peer": {"_": "inputPeerEmpty"}, "limit": 500, "hash": 0}),
+    )
+    .expect("dialogs all");
+    assert_eq!(all["_"], "messages.dialogs", "untruncated page is plain dialogs");
+    assert_eq!(all["dialogs"].as_array().expect("dialogs").len() as i64, total);
 }

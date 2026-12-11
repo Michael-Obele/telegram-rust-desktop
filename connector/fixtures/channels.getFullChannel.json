@@ -5,7 +5,7 @@
     "channel": {
       "_": "inputChannel",
       "channel_id": 1271737492,
-      "access_hash": 0
+      "access_hash": 1282859170
     }
   },
   "expect_tag": "messages.chatFull",

@@ -61,13 +61,33 @@ fn access_hash_for(kind_segment: &str, key: &str) -> i64 {
     stable_id(&format!("access:{kind_segment}:{key}"))
 }
 
-/// The TL numeric id for a dialog of the given kind, as carried in
-/// user_id / channel_id / chat_id fields per kind.
-fn tl_peer_numeric_id(dialog: &DialogSummary) -> i64 {
-    match dialog.kind.as_str() {
-        "user" => user_id_for_chat(&dialog.chat_id),
-        "channel" => channel_id_for_chat(&dialog.chat_id),
-        _ => basic_chat_id_for_chat(&dialog.chat_id),
+/// The access_hash builders mint for a dialog of `kind` ("user" /
+/// "channel"; anything else maps to the basic-chat segment). The strict
+/// peer resolver requires user/channel access_hash params to equal this.
+pub fn minted_access_hash(kind: &str, chat_id: &str) -> i64 {
+    access_hash_for(kind_segment(kind), chat_id)
+}
+
+/// Synthetic dialog for inputUserSelf/inputPeerSelf (layer.d.ts:70/:24).
+/// chat_id "self" is deliberate: user_id_for_chat("self") hashes
+/// "user:self", i.e. self_user_id(), and the minted access hash matches
+/// self_user_object. The mock engine has no self chat history, so engine
+/// loads against it fail honestly downstream.
+pub fn self_dialog_summary() -> DialogSummary {
+    DialogSummary {
+        chat_id: "self".to_string(),
+        title: "Spike Account".to_string(),
+        kind: "user".to_string(),
+        hue: 0,
+        last_text: String::new(),
+        last_at: 0,
+        last_from_me: false,
+        last_read: true,
+        unread: 0,
+        pinned: false,
+        muted: false,
+        archived: false,
+        online: false,
     }
 }
 
@@ -91,8 +111,8 @@ pub fn peer_object_for_dialog(dialog: &DialogSummary) -> Value {
 }
 
 /// Input peer (inputPeerUser|inputPeerChat|inputPeerChannel) for a dialog,
-/// with a deterministic dummy access_hash (Web K echoes it back in params;
-/// the resolver matches on the id only, see resolve_peer).
+/// with the deterministic minted access_hash (Web K echoes it back in
+/// params; the strict resolver requires it back verbatim, see resolve_peer).
 pub fn input_peer_for_dialog(dialog: &DialogSummary) -> Value {
     let access_hash = access_hash_for(kind_segment(&dialog.kind), &dialog.chat_id);
     match dialog.kind.as_str() {
@@ -478,15 +498,20 @@ pub fn dialog_object(dialog: &DialogSummary, top_engine_message_id: Option<&str>
     Value::Object(object)
 }
 
-/// Parse a JSON long that Web K may send as a number or a decimal string
-/// (CONNECTOR-SEAM.md section 10.3: longs travel as strings above 2^53;
-/// batch-1 minted ids are small, but accept both forms).
+/// Parse a JSON long STRICTLY integral-only (forge spec): a JSON integer
+/// that fits i64 (as_i64, or as_u64 <= i64::MAX). Floats (even 5.0),
+/// strings, and out-of-range integers are rejected (None) so callers map
+/// them to 400 instead of silently truncating/parsing a foreign shape.
+/// Minted ids are < 2^31, so Web K sends them as exact JSON numbers.
 pub fn parse_i64_value(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|f| f as i64)),
-        Value::String(text) => text.trim().parse::<i64>().ok(),
+        // is_f64 guard first: a float representation (5.0) is rejected
+        // even when its value is integral.
+        Value::Number(number) if !number.is_f64() => number.as_i64().or_else(|| {
+            number
+                .as_u64()
+                .and_then(|u| if u <= i64::MAX as u64 { Some(u as i64) } else { None })
+        }),
         _ => None,
     }
 }
@@ -497,37 +522,58 @@ pub fn all_dialogs(engine: &dyn Engine) -> Result<Vec<DialogSummary>, super::Rpc
         .map_err(|err| super::map_engine_error(err, Some("INVALID_PARAMS")))
 }
 
-fn resolve_numeric_peer(
-    dialogs: &[DialogSummary],
-    numeric_id: i64,
-    kind_hint: Option<&str>,
-) -> Result<DialogSummary, super::RpcError> {
-    for dialog in dialogs {
-        let matches = match kind_hint {
-            Some("user") => {
-                dialog.kind == "user" && user_id_for_chat(&dialog.chat_id) == numeric_id
-            }
-            Some("channel") => {
-                dialog.kind == "channel" && channel_id_for_chat(&dialog.chat_id) == numeric_id
-            }
-            Some("chat") => {
-                dialog.kind == "group" && basic_chat_id_for_chat(&dialog.chat_id) == numeric_id
-            }
-            _ => tl_peer_numeric_id(dialog) == numeric_id,
-        };
-        if matches {
-            return Ok(dialog.clone());
-        }
-    }
-    Err(super::RpcError::bad_request_detail(
-        "PEER_ID_INVALID",
-        format!("unknown peer id {numeric_id}"),
-    ))
+fn peer_invalid(detail: impl std::fmt::Display) -> super::RpcError {
+    super::RpcError::bad_request_detail("PEER_ID_INVALID", detail)
 }
 
-/// Resolve a TL peer-ish param (InputPeer / Peer / InputUser / InputChannel,
-/// numeric id, or a bare engine chatId string) to the engine dialog.
-/// inputPeerSelf / inputPeerEmpty have no mock dialog and are rejected.
+/// Required integral id/access_hash field of a strict peer object.
+fn req_peer_integral(map: &Map<String, Value>, key: &str) -> Result<i64, super::RpcError> {
+    let value = map
+        .get(key)
+        .ok_or_else(|| peer_invalid(format!("peer object carries no {key}")))?;
+    parse_i64_value(value).ok_or_else(|| peer_invalid(format!("{key} is not an integer")))
+}
+
+fn find_peer_dialog(
+    dialogs: &[DialogSummary],
+    numeric_id: i64,
+    kind: &str,
+) -> Result<DialogSummary, super::RpcError> {
+    let found = dialogs.iter().find(|dialog| {
+        dialog.kind == kind
+            && match kind {
+                "user" => user_id_for_chat(&dialog.chat_id) == numeric_id,
+                "channel" => channel_id_for_chat(&dialog.chat_id) == numeric_id,
+                _ => basic_chat_id_for_chat(&dialog.chat_id) == numeric_id,
+            }
+    });
+    found
+        .cloned()
+        .ok_or_else(|| peer_invalid(format!("unknown peer id {numeric_id}")))
+}
+
+/// inputPeerUser/inputPeerChannel must echo the builders-minted hash.
+fn check_peer_access_hash(map: &Map<String, Value>, dialog: &DialogSummary) -> Result<(), super::RpcError> {
+    let given = req_peer_integral(map, "access_hash")?;
+    if given != minted_access_hash(&dialog.kind, &dialog.chat_id) {
+        return Err(peer_invalid("access_hash mismatch"));
+    }
+    Ok(())
+}
+
+/// Resolve a TL peer param to the engine dialog. STRICT (forge spec):
+/// the peer must be an object whose "_" is inputPeerUser (user_id +
+/// minted access_hash), inputPeerChat (chat_id), inputPeerChannel
+/// (channel_id + minted access_hash), or a self tag (inputUserSelf per
+/// spec, plus inputPeerSelf, the actual InputPeer self tag at
+/// layer.d.ts:24; both resolve to self_dialog_summary()). Ids and
+/// access hashes must be integral i64 (parse_i64_value). A bare
+/// string/number, any other tag (output peers peerUser/peerChat/
+/// peerChannel, inputUser/inputChannel, FromMessage wrappers,
+/// inputPeerEmpty), a missing/non-integral field, or a mismatched
+/// access_hash is 400 PEER_ID_INVALID. Callers whose TL params carry a
+/// different input type (channels.getFullChannel's InputChannel) must
+/// translate to the inputPeer shape before calling this.
 pub fn resolve_peer(engine: &dyn Engine, peer: &Value) -> Result<DialogSummary, super::RpcError> {
     let dialogs = all_dialogs(engine)?;
     resolve_peer_with_dialogs(&dialogs, peer)
@@ -537,68 +583,31 @@ pub fn resolve_peer_with_dialogs(
     dialogs: &[DialogSummary],
     peer: &Value,
 ) -> Result<DialogSummary, super::RpcError> {
-    match peer {
-        Value::Number(_) => {
-            let numeric_id = parse_i64_value(peer).ok_or_else(|| {
-                super::RpcError::bad_request_detail("PEER_ID_INVALID", "peer id is not an integer")
-            })?;
-            resolve_numeric_peer(dialogs, numeric_id, None)
+    let Value::Object(map) = peer else {
+        return Err(peer_invalid("peer must be an object"));
+    };
+    let Some(tag) = map.get("_").and_then(Value::as_str) else {
+        return Err(peer_invalid("peer object carries no _ tag"));
+    };
+    match tag {
+        "inputPeerUser" => {
+            let numeric_id = req_peer_integral(map, "user_id")?;
+            let dialog = find_peer_dialog(dialogs, numeric_id, "user")?;
+            check_peer_access_hash(map, &dialog)?;
+            Ok(dialog)
         }
-        Value::String(text) => {
-            if let Ok(numeric_id) = text.trim().parse::<i64>() {
-                resolve_numeric_peer(dialogs, numeric_id, None)
-            } else if let Some(dialog) = dialogs.iter().find(|d| d.chat_id == *text) {
-                Ok(dialog.clone())
-            } else {
-                Err(super::RpcError::bad_request_detail(
-                    "PEER_ID_INVALID",
-                    format!("unknown peer {text}"),
-                ))
-            }
+        "inputPeerChannel" => {
+            let numeric_id = req_peer_integral(map, "channel_id")?;
+            let dialog = find_peer_dialog(dialogs, numeric_id, "channel")?;
+            check_peer_access_hash(map, &dialog)?;
+            Ok(dialog)
         }
-        Value::Object(map) => {
-            let tag = map.get("_").and_then(Value::as_str).unwrap_or("");
-            if tag == "inputPeerEmpty" || tag == "inputPeerSelf" || tag == "inputUserEmpty" {
-                return Err(super::RpcError::bad_request_detail(
-                    "PEER_ID_INVALID",
-                    format!("{tag} has no mock dialog"),
-                ));
-            }
-            // FromMessage wrappers carry the real peer in "peer".
-            if tag.contains("FromMessage") {
-                if let Some(inner) = map.get("peer") {
-                    return resolve_peer_with_dialogs(dialogs, inner);
-                }
-            }
-            let kind_hint = if map.contains_key("user_id") {
-                Some("user")
-            } else if map.contains_key("channel_id") {
-                Some("channel")
-            } else if map.contains_key("chat_id") {
-                Some("chat")
-            } else {
-                None
-            };
-            for key in ["user_id", "channel_id", "chat_id", "id"] {
-                if let Some(value) = map.get(key) {
-                    let numeric_id = parse_i64_value(value).ok_or_else(|| {
-                        super::RpcError::bad_request_detail(
-                            "PEER_ID_INVALID",
-                            format!("{key} is not an integer"),
-                        )
-                    })?;
-                    return resolve_numeric_peer(dialogs, numeric_id, kind_hint);
-                }
-            }
-            Err(super::RpcError::bad_request_detail(
-                "PEER_ID_INVALID",
-                "peer object carries no id",
-            ))
+        "inputPeerChat" => {
+            let numeric_id = req_peer_integral(map, "chat_id")?;
+            find_peer_dialog(dialogs, numeric_id, "group")
         }
-        _ => Err(super::RpcError::bad_request_detail(
-            "PEER_ID_INVALID",
-            "peer must be an object or id",
-        )),
+        "inputUserSelf" | "inputPeerSelf" => Ok(self_dialog_summary()),
+        other => Err(peer_invalid(format!("unsupported peer tag {other}"))),
     }
 }
 

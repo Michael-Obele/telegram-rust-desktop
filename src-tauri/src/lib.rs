@@ -296,11 +296,20 @@ fn settings_set(state: tauri::State<'_, AppState>, patch: SettingsPatch) -> Engi
 
 #[tauri::command]
 fn tl_invoke(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     method: String,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, connector::RpcError> {
-    connector::dispatch(&*state.engine, &method, params)
+    let result = connector::dispatch(&*state.engine, &method, params)?;
+    // Forge spec: a TL Updates result is ALSO pushed as a "tl-update"
+    // Tauri event (the fake networker's updatesProcessor sink listens
+    // for it). Duplicate delivery into Web K is safe: pts/seq guards in
+    // apiUpdatesManager drop the second copy as a duplicate.
+    if result.get("_").and_then(serde_json::Value::as_str) == Some("updates") {
+        let _ = app.emit("tl-update", result.clone());
+    }
+    Ok(result)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
