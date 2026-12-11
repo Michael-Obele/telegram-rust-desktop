@@ -323,6 +323,14 @@ pub fn run() {
                 .ok()
                 .map(|dir| dir.join("settings.json"));
             let engine: Arc<dyn Engine> = Arc::new(MockEngine::new(settings_path));
+            // Spike bootstrap (mock engine only): seed demo credentials so
+            // the Web K connector login path (auth.sendCode -> signIn) works
+            // in the packaged app with no credential-entry screen yet. Real
+            // TDLib wiring replaces this with keychain-held per-user
+            // credentials (D4/D9) — never build-time env values.
+            if matches!(engine.auth_state_get(), Ok(AuthState::WaitCredentials)) {
+                let _ = engine.credentials_set("1234567", "0123456789abcdef0123456789abcdef");
+            }
             app.manage(AppState {
                 engine,
                 seq: Arc::new(AtomicU64::new(0)),

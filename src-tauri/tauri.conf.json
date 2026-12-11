@@ -1,4 +1,3 @@
-
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "telegram-rust-desktop",
@@ -7,14 +6,14 @@
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "bun run build",
-    "frontendDist": "../dist"
+    "beforeBuildCommand": "cd webk && VITE_CONNECTOR=tauri ./node_modules/.bin/vite build",
+    "frontendDist": "../webk/dist"
   },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "Telegram — spike",
+        "title": "Telegram",
         "width": 1280,
         "height": 800,
         "minWidth": 940,
@@ -22,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: asset:; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset:; media-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost blob: data: ws: wss:"
     }
   },
   "bundle": {
