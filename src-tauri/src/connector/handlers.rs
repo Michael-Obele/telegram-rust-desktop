@@ -162,7 +162,15 @@ pub fn auth_sign_in(engine: &dyn Engine, params: &Value) -> Result<Value, RpcErr
         }
     })?;
     match state {
-        AuthState::WaitPassword if is_mock_engine(engine) => Ok(authorization_object(engine)),
+        AuthState::WaitPassword if is_mock_engine(engine) => {
+            // Mock mode skips the 2FA card (above), so drive the engine to
+            // Ready here — authorization_object must not leave it parked in
+            // wait_password (persisted state would resurrect the card).
+            engine
+                .auth_submit("password", "connector-mock")
+                .map_err(|err| map_engine_error(err, Some("AUTH_NOT_READY")))?;
+            Ok(authorization_object(engine))
+        },
         AuthState::WaitPassword => Err(RpcError::new(
             401,
             "SESSION_PASSWORD_NEEDED cloud password required after login code",
