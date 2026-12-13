@@ -39,6 +39,7 @@ struct Inner {
     messages: HashMap<String, Vec<EngineMessage>>,
     users: HashMap<i64, String>,
     settings: Settings,
+    creds: Option<(String, String)>,
 }
 
 pub struct TdlibEngine {
@@ -48,6 +49,7 @@ pub struct TdlibEngine {
     inner: Arc<Mutex<Inner>>,
     client_id: Arc<Mutex<Option<i32>>>,
     generation: Arc<AtomicU64>,
+    receiver_started: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     handle: tokio::runtime::Handle,
     _runtime: tokio::runtime::Runtime,
@@ -106,6 +108,7 @@ impl TdlibEngine {
             })),
             client_id: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            receiver_started: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             handle,
             _runtime: runtime,
@@ -244,9 +247,8 @@ impl TdlibEngine {
         std::fs::create_dir_all(&files_dir).map_err(io_engine_error)?;
         let client_id = tdlib_rs::create_client();
         *self.client_id.lock().unwrap() = Some(client_id);
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.running.store(true, Ordering::SeqCst);
-        self.spawn_receiver(client_id, generation);
+        self.ensure_receiver();
         let result = self.run(functions::set_tdlib_parameters(
             false,
             account_dir.to_string_lossy().into_owned(),
@@ -270,30 +272,70 @@ impl TdlibEngine {
                 if inner.auth == AuthState::WaitCredentials {
                     inner.auth = AuthState::WaitPhone;
                 }
+                inner.creds = Some((api_id.to_string(), api_hash.to_string()));
                 inner.has_credentials = true;
                 Ok(())
             }
             Err(err) => {
-                self.running.store(false, Ordering::SeqCst);
                 *self.client_id.lock().unwrap() = None;
                 Err(err)
             }
         }
     }
 
-    fn spawn_receiver(&self, client_id: i32, generation: u64) {
+    // One receiver thread for the engine lifetime: tdlib_rs::receive is
+    // global across clients, so per-client threads would steal each
+    // other's updates. This thread filters by the current client id.
+    fn ensure_receiver(&self) {
+        if self.receiver_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let inner = self.inner.clone();
-        let counter = self.generation.clone();
+        let clients = self.client_id.clone();
         let running = self.running.clone();
         std::thread::spawn(move || {
-            while running.load(Ordering::SeqCst) && counter.load(Ordering::SeqCst) == generation {
+            while running.load(Ordering::SeqCst) {
                 if let Some((update, cid)) = tdlib_rs::receive() {
-                    if cid == client_id {
+                    let current = *clients.lock().unwrap();
+                    if Some(cid) == current {
                         handle_update(&inner, &update);
                     }
                 }
             }
         });
+    }
+
+    // TDLib authorization is single-mode: once a QR link is requested,
+    // setAuthenticationPhoneNumber is rejected as unexpected (and QR is
+    // rejected mid phone-code). Restarting the client on the same
+    // database is the supported switch; pre-login there is no session
+    // to lose.
+    fn restart_client(&self) -> EngineResult<i32> {
+        let (api_id, api_hash) = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .creds
+                .clone()
+                .ok_or_else(|| EngineError::not_ready("set api credentials first"))?
+        };
+        if let Some(old) = self.client_id.lock().unwrap().take() {
+            let _ = self.run(functions::close(old));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        // Same-database restart restores the old authorization mode from
+        // the binlog, so the switch still rejects the other route. The
+        // database only holds pre-login state at this point (no session
+        // exists until Ready), so wiping it is safe and deterministic.
+        let _ = std::fs::remove_dir_all(self.db_dir.join(ACCOUNT_ID));
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.auth = AuthState::WaitCredentials;
+            inner.qr_link = None;
+            inner.qr_link_at = None;
+        }
+        self.start_client(&api_id, &api_hash)?;
+        self.wait_for_auth(|state| *state != AuthState::WaitCredentials);
+        self.ensure_client()
     }
 
     fn fetch_dialogs(
@@ -873,6 +915,11 @@ impl Engine for TdlibEngine {
         match field {
             "phone" => {
                 let phone = validate_phone(value)?;
+                let client_id = if self.inner.lock().unwrap().qr_link.is_some() {
+                    self.restart_client()?
+                } else {
+                    client_id
+                };
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.phone_masked = Some(mask_phone(&phone));
@@ -928,6 +975,14 @@ impl Engine for TdlibEngine {
                 }
             }
         }
+        let client_id = if matches!(
+            self.auth_state_get(),
+            Ok(AuthState::WaitCode { .. } | AuthState::WaitPassword)
+        ) {
+            self.restart_client()?
+        } else {
+            client_id
+        };
         self.handle
             .block_on(functions::request_qr_code_authentication(vec![], client_id))
             .map_err(|err| EngineError::not_ready(err.message))?;
@@ -984,7 +1039,6 @@ impl Engine for TdlibEngine {
             self.wait_for_auth(|state| *state == AuthState::Closed);
             let _ = self.run(functions::close(client_id));
         }
-        self.running.store(false, Ordering::SeqCst);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.auth = AuthState::WaitCredentials;
@@ -992,6 +1046,7 @@ impl Engine for TdlibEngine {
             inner.qr_link_at = None;
             inner.phone_masked = None;
             inner.has_credentials = false;
+            inner.creds = None;
             inner.self_name = None;
             inner.self_phone = None;
             inner.self_user_id = None;
