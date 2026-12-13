@@ -1,7 +1,7 @@
 From 2e8522f75e0a9159d85e2be57d5593da59a5241d Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 02:43:19 +0100
-Subject: [PATCH 1/6] connector: fake networker + tauri bridge + 2 touchpoints
+Subject: [PATCH 1/7] connector: fake networker + tauri bridge + 2 touchpoints
  (C3)
 
 ---
@@ -704,11 +704,10 @@ index 00000000..5a138167
 -- 
 2.43.0
 
-
 From 0b1a7e108cfe126ca6d073f29c3cb55ddebc596d Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 02:53:01 +0100
-Subject: [PATCH 2/6] connector: mock notify_settings +
+Subject: [PATCH 2/7] connector: mock notify_settings +
  getState/contacts/contentSettings stubs (C4)
 
 ---
@@ -807,11 +806,10 @@ index 402ba4a5..bed009d2 100644
 -- 
 2.43.0
 
-
 From b4a242a5351680d2eb5dec02cee0b3c8f68989f8 Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 03:10:00 +0100
-Subject: [PATCH 3/6] connector: open-chat method batch + connection state (C4)
+Subject: [PATCH 3/7] connector: open-chat method batch + connection state (C4)
 
 ---
  src/lib/appManagers/apiManager.ts    |   2 +-
@@ -1186,11 +1184,10 @@ index 5a138167..4838e39e 100644
 -- 
 2.43.0
 
-
 From dc8e368eeba183d922d5122c6a51f9ab25200a60 Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 03:29:54 +0100
-Subject: [PATCH 4/6] connector: forge fixes - pts/seq split, difference,
+Subject: [PATCH 4/7] connector: forge fixes - pts/seq split, difference,
  checkPassword, QR seed (C7 fix)
 
 ---
@@ -1643,11 +1640,10 @@ index 4838e39e..9530650a 100644
 -- 
 2.43.0
 
-
 From bbb449b65a37295aae726b63202fa9ef75552ac5 Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 03:34:25 +0100
-Subject: [PATCH 5/6] connector: clamp channelDifference pts >= 0 (forge delta)
+Subject: [PATCH 5/7] connector: clamp channelDifference pts >= 0 (forge delta)
 
 ---
  src/lib/connectors/tauriBridge.ts | 2 +-
@@ -1669,11 +1665,10 @@ index da4fb73d..e0765a6a 100644
 -- 
 2.43.0
 
-
 From 4bedce8fd1b5979fdee50e96c29996fee88930ce Mon Sep 17 00:00:00 2001
 From: telegram-rust-desktop <dev@local>
 Date: Fri, 11 Dec 2026 10:01:05 +0100
-Subject: [PATCH 6/6] connector: mock exportLoginToken for QR card
+Subject: [PATCH 6/7] connector: mock exportLoginToken for QR card
 
 ---
  src/lib/connectors/tauriBridge.ts | 2 ++
@@ -1692,6 +1687,47 @@ index e0765a6a..e99b2e23 100644
      case 'auth.sendCode':
        return {
          _: 'auth.sentCode',
+-- 
+2.43.0
+
+From 392fe81c9379c04a5cf38f6fcc63b93b58a86fdb Mon Sep 17 00:00:00 2001
+From: Michael Obubelebra Amachree <amachree9630@gmail.com>
+Date: Sun, 13 Dec 2026 05:31:49 +0100
+Subject: [PATCH 7/7] connector: pass plaintext password for local TDLib check
+
+---
+ src/lib/appManagers/passwordManager.ts | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/lib/appManagers/passwordManager.ts b/src/lib/appManagers/passwordManager.ts
+index 6c5e58a6..23259111 100644
+--- a/src/lib/appManagers/passwordManager.ts
++++ b/src/lib/appManagers/passwordManager.ts
+@@ -8,6 +8,7 @@
+ import type {AccountPassword, AccountUpdatePasswordSettings, InputCheckPasswordSRP, PasswordKdfAlgo} from '@layer';
+ import randomize from '@helpers/array/randomize';
+ import {AppManager} from '@appManagers/manager';
++import {isConnectorEnabled} from '@lib/connectors/tauriBridge';
+ 
+ export class PasswordManager extends AppManager {
+   public getState(): Promise<AccountPassword> {
+@@ -75,8 +76,14 @@ export class PasswordManager extends AppManager {
+     return this.getInputCheckPassword(password, state).then((inputCheckPassword) => {
+       // console.log('SRP', inputCheckPassword);
+       return this.apiManager.invokeApi('auth.checkPassword', {
+-        password: inputCheckPassword as InputCheckPasswordSRP.inputCheckPasswordSRP
+-      }, options).then(async(auth) => {
++        password: inputCheckPassword as InputCheckPasswordSRP.inputCheckPasswordSRP,
++        // * [connector] the local Rust engine checks the cloud password via
++        // * TDLib checkAuthenticationPassword, which needs the plaintext;
++        // * the SRP proof above is one-way. Connector-only field over local
++        // * IPC; upstream MTProto never sees it (field absent when the
++        // * connector is disabled).
++        ...(isConnectorEnabled() ? {password_plain: password} : {})
++      } as any, options).then(async(auth) => {
+         if(auth._ === 'auth.authorization') {
+           await this.apiManager.setUser(auth.user);
+         }
 -- 
 2.43.0
 

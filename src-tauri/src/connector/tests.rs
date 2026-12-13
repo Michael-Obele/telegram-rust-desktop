@@ -101,6 +101,16 @@ fn load_fixture(method: &str) -> Fixture {
 }
 
 #[test]
+fn export_login_token_never_fabricates_a_token_for_mock_engine() {
+    let _guard = lock_send();
+    let engine = engine_for_setup("wait_phone");
+    let err = dispatch(&engine, "auth.exportLoginToken", json!({"except_ids": []}))
+        .expect_err("mock engine must not fabricate a QR login token");
+    assert_eq!(err.code, 400);
+    assert_eq!(err.error_type(), "QR_LOGIN_UNSUPPORTED");
+}
+
+#[test]
 fn fixtures_cover_registry_and_dispatch_shapes() {
     let _guard = lock_send();
     let methods = registered_methods();

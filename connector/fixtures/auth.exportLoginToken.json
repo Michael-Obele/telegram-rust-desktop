@@ -4,10 +4,14 @@
   "request": {
     "except_ids": []
   },
-  "expect_tag": "auth.loginToken",
+  "expect_tag": null,
+  "expect_error_code": 400,
+  "expect_error_type": "QR_LOGIN_UNSUPPORTED",
   "expect_keys": [
-    "_",
-    "token",
-    "expires"
+    "error_code",
+    "error_message",
+    "code",
+    "type",
+    "message"
   ]
 }

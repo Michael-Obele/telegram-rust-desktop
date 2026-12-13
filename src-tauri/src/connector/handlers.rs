@@ -190,12 +190,27 @@ pub fn auth_sign_in(engine: &dyn Engine, params: &Value) -> Result<Value, RpcErr
 /// password submit when it sits in wait_password, and return
 /// auth.authorization. Idempotent when already Ready (no submit). Any
 /// other engine state is an honest 400 AUTH_NOT_READY.
-pub fn auth_check_password(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+pub fn auth_check_password(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    // The Web K connector patch forwards the plaintext password as
+    // password_plain (local IPC only): TDLib checkAuthenticationPassword
+    // needs it, and the SRP proof in params.password is one-way. Mock
+    // engines ignore the value and accept any proof, as before.
+    let plain = params.get("password_plain").and_then(Value::as_str).map(str::to_string);
     match engine.auth_state_get().map_err(|err| map_engine_error(err, Some("AUTH_NOT_READY")))? {
         AuthState::Ready => Ok(authorization_object(engine)),
         AuthState::WaitPassword => {
+            let value = match plain {
+                Some(p) if !p.trim().is_empty() => p,
+                _ if is_mock_engine(engine) => "connector-check-password".to_string(),
+                _ => {
+                    return Err(RpcError::bad_request_detail(
+                        "PASSWORD_REQUIRED",
+                        "cloud password is required",
+                    ))
+                }
+            };
             engine
-                .auth_submit("password", "connector-check-password")
+                .auth_submit("password", &value)
                 .map_err(|err| map_engine_error(err, Some("AUTH_NOT_READY")))?;
             Ok(authorization_object(engine))
         }
@@ -275,24 +290,38 @@ pub(crate) fn password_algo() -> Value {
 /// NOT g^b mod p for any password the engine knows; completion goes
 /// through auth.checkPassword, which accepts any proof engine-side.
 
-/// auth.exportLoginToken: mock QR token for the Web K QR card.
-/// Token rotates with the connector pts counter; expires in 300s.
-/// Real QR login arrives with TDLib (waitOtherDeviceConfirmation link).
-pub fn auth_export_login_token(_engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
-    let mut x: u64 = super::current_pts()
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(0x1234_5678_9ABC_DEF0);
-    let mut token: Vec<u8> = Vec::with_capacity(32);
-    for _ in 0..32 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        token.push((x >> 56) as u8);
+/// auth.exportLoginToken: real QR login token from the engine (TDLib
+/// waitOtherDeviceConfirmation link). Engines without QR support return
+/// QR_LOGIN_UNSUPPORTED instead of ever fabricating a token: a fabricated
+/// token makes the phone report auth token invalid because Telegram never
+/// issued it. Once authorized (scan confirmed on the phone), returns
+/// auth.loginTokenSuccess so the Web K QR card can finish into the IM.
+pub fn auth_export_login_token(engine: &dyn Engine, _params: &Value) -> Result<Value, RpcError> {
+    if matches!(engine.auth_state_get(), Ok(AuthState::Ready)) {
+        return Ok(json!({
+            "_": "auth.loginTokenSuccess",
+            "authorization": authorization_object(engine),
+        }));
     }
-    Ok(serde_json::json!({
+    if matches!(engine.auth_state_get(), Ok(AuthState::WaitCredentials)) {
+        let api_id = _params.get("api_id").and_then(param_string);
+        let api_hash = _params.get("api_hash").and_then(Value::as_str);
+        if let (Some(api_id), Some(api_hash)) = (api_id, api_hash) {
+            engine
+                .credentials_set(api_id.trim(), api_hash.trim())
+                .map_err(|err| map_engine_error(err, Some("QR_LOGIN_UNSUPPORTED")))?;
+        }
+    }
+    let link = engine
+        .auth_qr_link()
+        .map_err(|err| map_engine_error(err, Some("QR_LOGIN_UNSUPPORTED")))?;
+    let token = crate::tdlib_engine::parse_qr_link_token(&link).ok_or_else(|| {
+        RpcError::bad_request_detail("QR_LOGIN_UNSUPPORTED", "engine returned an unusable qr link")
+    })?;
+    Ok(json!({
         "_": "auth.loginToken",
         "token": token,
-        "expires": now_sec() + 300,
+        "expires": now_sec() + 30,
     }))
 }
 

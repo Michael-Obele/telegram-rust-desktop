@@ -26,6 +26,11 @@
   },
   "bundle": {
     "active": true,
+    "linux": {
+      "deb": {
+        "depends": ["libc++1", "libc++abi1"]
+      }
+    },
     "targets": "all",
     "icon": [
       "icons/32x32.png",

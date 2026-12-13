@@ -57,6 +57,15 @@ pub trait Engine: Send + Sync {
     fn settings_set(&self, patch: SettingsPatch) -> EngineResult<Settings>;
     fn dialog_get(&self, chat_id: &str) -> EngineResult<Option<DialogSummary>>;
     fn unread_total(&self) -> EngineResult<u32>;
+    /// Fresh QR-login authorization link (tg://login?token=...) from a
+    /// real engine. Default: unsupported. Engines must never fabricate a
+    /// token: an unissued token makes the phone report it invalid.
+    fn auth_qr_link(&self) -> EngineResult<String> {
+        Err(EngineError::new(
+            "qr_unsupported",
+            "qr login is not available in this engine; use phone number login",
+        ))
+    }
 }
 
 struct Inner {
@@ -178,7 +187,7 @@ impl MockEngine {
     }
 }
 
-fn load_persisted(path: &PathBuf) -> (Settings, AuthState, bool) {
+pub(crate) fn load_persisted(path: &PathBuf) -> (Settings, AuthState, bool) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return (Settings::default(), AuthState::WaitCredentials, false);
     };
@@ -243,7 +252,7 @@ fn require_id(value: &str, field: &str) -> EngineResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_api_id(value: &str) -> EngineResult<String> {
+pub(crate) fn validate_api_id(value: &str) -> EngineResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Err(EngineError::invalid_input("apiId must contain digits only"));
@@ -254,7 +263,7 @@ fn validate_api_id(value: &str) -> EngineResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_api_hash(value: &str) -> EngineResult<String> {
+pub(crate) fn validate_api_hash(value: &str) -> EngineResult<String> {
     let trimmed = value.trim();
     if trimmed.len() != 32 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(EngineError::invalid_input(
@@ -264,7 +273,7 @@ fn validate_api_hash(value: &str) -> EngineResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_phone(value: &str) -> EngineResult<String> {
+pub(crate) fn validate_phone(value: &str) -> EngineResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(EngineError::invalid_input("phone number must not be empty"));
@@ -290,7 +299,7 @@ fn validate_emoji(value: &str) -> EngineResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn mask_phone(phone: &str) -> String {
+pub(crate) fn mask_phone(phone: &str) -> String {
     let digits: Vec<char> = phone.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() >= 2 {
         let n = digits.len();

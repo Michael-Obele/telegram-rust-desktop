@@ -1,5 +1,6 @@
 pub mod connector;
 pub mod engine;
+pub mod tdlib_engine;
 pub mod secrets;
 pub mod types;
 
@@ -7,6 +8,7 @@ pub mod types;
 mod engine_tests;
 
 use engine::{ACCOUNT_ID, Engine, MockEngine};
+use tdlib_engine::TdlibEngine;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -322,13 +324,26 @@ pub fn run() {
                 .app_config_dir()
                 .ok()
                 .map(|dir| dir.join("settings.json"));
-            let engine: Arc<dyn Engine> = Arc::new(MockEngine::new(settings_path));
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from(".telegram-rust-desktop-data"));
+            let use_mock_engine = std::env::var("TELEGRAM_ENGINE")
+                .map(|value| value == "mock")
+                .unwrap_or(false);
+            let engine: Arc<dyn Engine> = if use_mock_engine {
+                Arc::new(MockEngine::new(settings_path.clone()))
+            } else {
+                Arc::new(TdlibEngine::new(settings_path.clone(), app_data_dir))
+            };
             // Spike bootstrap (mock engine only): seed demo credentials so
             // the Web K connector login path (auth.sendCode -> signIn) works
             // in the packaged app with no credential-entry screen yet. Real
             // TDLib wiring replaces this with keychain-held per-user
             // credentials (D4/D9) — never build-time env values.
-            if matches!(engine.auth_state_get(), Ok(AuthState::WaitCredentials)) {
+            // Spike bootstrap (mock engine only): seed demo credentials so
+            // the Web K connector login path works in the packaged mock app.
+            if use_mock_engine && matches!(engine.auth_state_get(), Ok(AuthState::WaitCredentials)) {
                 let _ = engine.credentials_set("1234567", "0123456789abcdef0123456789abcdef");
             }
             app.manage(AppState {
