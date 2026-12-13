@@ -975,10 +975,16 @@ impl Engine for TdlibEngine {
                 }
             }
         }
-        let client_id = if matches!(
-            self.auth_state_get(),
-            Ok(AuthState::WaitCode { .. } | AuthState::WaitPassword)
-        ) {
+        let restart_for_phone_flow = match self.auth_state_get() {
+            Ok(AuthState::WaitCode { .. }) => true,
+            // WaitPassword after a QR confirmation must not restart: the
+            // handler answers SESSION_PASSWORD_NEEDED and Web K shows the
+            // password card against this same client. Only a phone-flow
+            // password wait (no QR link ever issued) counts as a switch.
+            Ok(AuthState::WaitPassword) => self.inner.lock().unwrap().qr_link.is_none(),
+            _ => false,
+        };
+        let client_id = if restart_for_phone_flow {
             self.restart_client()?
         } else {
             client_id

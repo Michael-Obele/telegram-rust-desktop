@@ -303,6 +303,16 @@ pub fn auth_export_login_token(engine: &dyn Engine, _params: &Value) -> Result<V
             "authorization": authorization_object(engine),
         }));
     }
+    // QR confirmed on the phone but the account has a cloud password:
+    // TDLib now sits in wait_password. Tell Web K to show its password
+    // card instead of issuing QR tokens (issuing again would also trip
+    // the engine mode-switch restart, wiping the pending login).
+    if matches!(engine.auth_state_get(), Ok(AuthState::WaitPassword)) {
+        return Err(RpcError::new(
+            401,
+            "SESSION_PASSWORD_NEEDED cloud password required after login code",
+        ));
+    }
     if matches!(engine.auth_state_get(), Ok(AuthState::WaitCredentials)) {
         let api_id = _params.get("api_id").and_then(param_string);
         let api_hash = _params.get("api_hash").and_then(Value::as_str);

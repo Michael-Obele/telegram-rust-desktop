@@ -111,6 +111,16 @@ fn export_login_token_never_fabricates_a_token_for_mock_engine() {
 }
 
 #[test]
+fn export_login_token_tells_webk_to_ask_for_cloud_password() {
+    let _guard = lock_send();
+    let engine = engine_for_setup("wait_password");
+    let err = dispatch(&engine, "auth.exportLoginToken", json!({"except_ids": []}))
+        .expect_err("wait_password must surface SESSION_PASSWORD_NEEDED, not a token");
+    assert_eq!(err.code, 401);
+    assert_eq!(err.error_type(), "SESSION_PASSWORD_NEEDED");
+}
+
+#[test]
 fn fixtures_cover_registry_and_dispatch_shapes() {
     let _guard = lock_send();
     let methods = registered_methods();
