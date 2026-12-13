@@ -40,6 +40,7 @@ struct Inner {
     users: HashMap<i64, String>,
     settings: Settings,
     creds: Option<(String, String)>,
+    auth_seen: bool,
 }
 
 pub struct TdlibEngine {
@@ -119,8 +120,8 @@ impl TdlibEngine {
         // the api_id/api_hash Web K sends in auth params.
         if let Some((api_id, api_hash)) = engine.resolve_credentials() {
             if engine.start_client(&api_id, &api_hash).is_ok() {
-                let mut inner = engine.inner.lock().unwrap();
-                inner.has_credentials = true;
+                engine.inner.lock().unwrap().has_credentials = true;
+                engine.clean_stale_prelogin();
             }
         }
         engine
@@ -326,7 +327,14 @@ impl TdlibEngine {
         // the binlog, so the switch still rejects the other route. The
         // database only holds pre-login state at this point (no session
         // exists until Ready), so wiping it is safe and deterministic.
-        let _ = std::fs::remove_dir_all(self.db_dir.join(ACCOUNT_ID));
+        let account_dir = self.db_dir.join(ACCOUNT_ID);
+        for _ in 0..10 {
+            if !account_dir.exists() {
+                break;
+            }
+            let _ = std::fs::remove_dir_all(&account_dir);
+            std::thread::sleep(Duration::from_millis(200));
+        }
         {
             let mut inner = self.inner.lock().unwrap();
             inner.auth = AuthState::WaitCredentials;
@@ -372,6 +380,38 @@ impl TdlibEngine {
             .iter()
             .map(|c| map_dialog(c, &users, &titles, self_id))
             .collect())
+    }
+
+    // A previous app quit mid-login leaves a restored pre-login state in
+    // the database (password wait after a confirmed QR, or a stale QR
+    // link). Web K always starts at its sign-in card, so that state only
+    // strands the user: the QR card bounces straight to the password
+    // card before anything paints. Restart once on a wiped database;
+    // a Ready session (the valuable restore) is never touched, and a
+    // phone code still in flight (WaitCode) is left alone.
+    fn clean_stale_prelogin(&self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (auth, seen, qr_link) = {
+                let inner = self.inner.lock().unwrap();
+                (
+                    inner.auth.clone(),
+                    inner.auth_seen,
+                    inner.qr_link.clone(),
+                )
+            };
+            if is_stale_prelogin(&auth, seen, qr_link.as_deref()) {
+                let _ = self.restart_client();
+                return;
+            }
+            if seen && auth != AuthState::WaitCredentials {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn refresh_self(&self) {
@@ -593,6 +633,9 @@ fn touch_dialog_from_message(inner: &Arc<Mutex<Inner>>, mapped: &EngineMessage) 
 
 fn apply_auth_state(inner: &Arc<Mutex<Inner>>, state: &enums::AuthorizationState) {
     let mut guard = inner.lock().unwrap();
+    if !matches!(state, enums::AuthorizationState::WaitTdlibParameters) {
+        guard.auth_seen = true;
+    }
     match state {
         enums::AuthorizationState::WaitTdlibParameters => {
             if !guard.has_credentials {
@@ -1495,6 +1538,12 @@ impl Engine for TdlibEngine {
     }
 }
 
+fn is_stale_prelogin(auth: &AuthState, auth_seen: bool, qr_link: Option<&str>) -> bool {
+    auth_seen
+        && (matches!(auth, AuthState::WaitPassword)
+            || (*auth == AuthState::WaitPhone && qr_link.is_some()))
+}
+
 fn main_chat_list() -> enums::ChatList {
     enums::ChatList::Main
 }
@@ -1534,6 +1583,23 @@ mod tests {
             parse_engine_message_id(&id),
             Some((-100123456789, 987654321))
         );
+    }
+
+    #[test]
+    fn stale_prelogin_predicate_covers_restored_states() {
+        assert!(is_stale_prelogin(&AuthState::WaitPassword, true, None));
+        assert!(is_stale_prelogin(&AuthState::WaitPhone, true, Some("tg://login?token=x")));
+        assert!(!is_stale_prelogin(&AuthState::WaitPassword, false, None));
+        assert!(!is_stale_prelogin(&AuthState::WaitPhone, true, None));
+        assert!(!is_stale_prelogin(&AuthState::Ready, true, None));
+        assert!(!is_stale_prelogin(
+            &AuthState::WaitCode {
+                phone_masked: String::new(),
+                resend_in_sec: 0,
+            },
+            true,
+            None
+        ));
     }
 
     #[test]
