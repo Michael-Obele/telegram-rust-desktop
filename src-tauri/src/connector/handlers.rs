@@ -80,10 +80,11 @@ fn param_string(value: &Value) -> Option<String> {
 /// auth.sendCode: params {phone_number, api_id, api_hash, settings}.
 /// Engine: auth_submit("phone", phone_number) (wait_phone -> wait_code;
 /// a second sendCode in wait_code is the engine resend transition).
-/// Result: {_: auth.sentCode, type: {_: auth.sentCodeTypeApp, length: 5},
-/// phone_code_hash, timeout, phone_number}. phone_code_hash is a
-/// deterministic hash of the number; the mock signIn ignores it, but
-/// round-tripping a stable string keeps Web K state handling honest.
+/// Result: {_: auth.sentCode, type: {_: <auth.sentCodeType*> from TDLib's
+/// AuthenticationCodeType, length: the code length TDLib reported or 5 when
+/// unknown}, phone_code_hash, timeout, phone_number}. phone_code_hash is a
+/// deterministic connector-local round-trip token: TDLib's JSON API exposes
+/// no real hash, the mock signIn ignores it, and TDLib never reads it back.
 /// If the engine is still in wait_credentials and the caller supplied
 /// api_id/api_hash (Web K always does, from build-time env), bootstrap
 /// credentials first so a cold engine can log in through TL alone.
@@ -111,8 +112,10 @@ pub fn auth_send_code(engine: &dyn Engine, params: &Value) -> Result<Value, RpcE
             map_engine_error(err, Some("AUTH_NOT_READY"))
         }
     })?;
-    let timeout = match state {
-        AuthState::WaitCode { resend_in_sec, .. } => i64::from(resend_in_sec),
+    let (timeout, code_type, code_length) = match state {
+        AuthState::WaitCode { resend_in_sec, code_type, code_length, .. } => {
+            (i64::from(resend_in_sec), code_type, code_length)
+        }
         _ => {
             return Err(RpcError::bad_request_detail(
                 "AUTH_NOT_READY",
@@ -121,13 +124,32 @@ pub fn auth_send_code(engine: &dyn Engine, params: &Value) -> Result<Value, RpcE
         }
     };
     let phone_code_hash = format!("{:x}", fnv1a64(&phone_number));
+    let code_length = if code_length > 0 { code_length } else { 5 };
     Ok(json!({
         "_": "auth.sentCode",
-        "type": {"_": "auth.sentCodeTypeApp", "length": 5},
+        "type": {"_": code_type_tag(&code_type), "length": code_length},
         "phone_code_hash": phone_code_hash,
         "timeout": timeout,
         "phone_number": phone_number,
     }))
+}
+
+/// Build the TL sentCodeType constructor from the wire code type reported
+/// by TDLib ("app", "sms", "call", "flash_call", "fragment_sms",
+/// "email_code"). Unknown/empty falls back to App, today's shape.
+fn code_type_tag(code_type: &str) -> String {
+    let mut tag = String::from("auth.sentCodeType");
+    for word in code_type.split('_').filter(|part| !part.is_empty()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            tag.push(first.to_ascii_uppercase());
+            tag.push_str(&chars.as_str().to_ascii_lowercase());
+        }
+    }
+    if tag == "auth.sentCodeType" {
+        tag.push_str("App");
+    }
+    tag
 }
 
 /// auth.signIn: params {phone_number, phone_code_hash, phone_code}
@@ -307,7 +329,9 @@ pub fn auth_export_login_token(engine: &dyn Engine, _params: &Value) -> Result<V
     // TDLib now sits in wait_password. Tell Web K to show its password
     // card instead of issuing QR tokens (issuing again would also trip
     // the engine mode-switch restart, wiping the pending login).
-    if matches!(engine.auth_state_get(), Ok(AuthState::WaitPassword)) {
+    if matches!(engine.auth_state_get(), Ok(AuthState::WaitPassword))
+        && engine.auth_qr_pending()
+    {
         return Err(RpcError::new(
             401,
             "SESSION_PASSWORD_NEEDED cloud password required after login code",
@@ -331,7 +355,7 @@ pub fn auth_export_login_token(engine: &dyn Engine, _params: &Value) -> Result<V
     Ok(json!({
         "_": "auth.loginToken",
         "token": token,
-        "expires": now_sec() + 30,
+        "expires": now_sec() + 15,
     }))
 }
 

@@ -69,6 +69,13 @@ pub trait Engine: Send + Sync {
             "qr login is not available in this engine; use phone number login",
         ))
     }
+    /// True when a wait_password came from a QR login (a real QR link was
+    /// issued), so the connector keeps showing the password card. A
+    /// phone-origin password wait allows switching to QR instead.
+    /// Default false: engines with no QR never report a QR-origin wait.
+    fn auth_qr_pending(&self) -> bool {
+        false
+    }
 }
 
 struct Inner {
@@ -216,6 +223,8 @@ fn persisted_auth(kind: &str, has_credentials: bool) -> AuthState {
             // wait_code shows a placeholder until the code is submitted.
             phone_masked: "•••".to_string(),
             resend_in_sec: RESEND_IN_SEC,
+            code_type: "app".to_string(),
+            code_length: 0,
         },
         "wait_password" => AuthState::WaitPassword,
         "ready" => AuthState::Ready,
@@ -850,6 +859,13 @@ impl Engine for MockEngine {
         Ok(self.lock_inner()?.auth.clone())
     }
 
+    fn auth_qr_pending(&self) -> bool {
+        // The mock treats every wait_password as QR-origin so the
+        // connector's SESSION_PASSWORD_NEEDED branch stays testable
+        // without a real TDLib QR session.
+        true
+    }
+
     fn auth_submit(&self, field: &str, value: &str) -> EngineResult<AuthState> {
         let field = field.trim();
         if !matches!(field, "phone" | "code" | "password") {
@@ -875,6 +891,8 @@ impl Engine for MockEngine {
                 inner.auth = AuthState::WaitCode {
                     phone_masked: masked,
                     resend_in_sec: RESEND_IN_SEC,
+                    code_type: "app".to_string(),
+                    code_length: 5,
                 };
             }
             (AuthState::WaitPhone, _) => {
@@ -890,6 +908,8 @@ impl Engine for MockEngine {
                 inner.auth = AuthState::WaitCode {
                     phone_masked: masked,
                     resend_in_sec: RESEND_IN_SEC,
+                    code_type: "app".to_string(),
+                    code_length: 5,
                 };
             }
             (AuthState::WaitCode { .. }, "code") => {

@@ -17,7 +17,7 @@ use crate::types::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tdlib_rs::{enums, functions, types as tt};
@@ -41,6 +41,10 @@ struct Inner {
     settings: Settings,
     creds: Option<(String, String)>,
     auth_seen: bool,
+    /// Bumped whenever a client is (re)started. The receiver snapshots it
+    /// before receive and rechecks it under the Inner lock before applying,
+    /// so an update captured before a restart can never land on a new client.
+    epoch: u64,
 }
 
 pub struct TdlibEngine {
@@ -49,7 +53,6 @@ pub struct TdlibEngine {
     db_dir: PathBuf,
     inner: Arc<Mutex<Inner>>,
     client_id: Arc<Mutex<Option<i32>>>,
-    generation: Arc<AtomicU64>,
     receiver_started: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     handle: tokio::runtime::Handle,
@@ -65,6 +68,57 @@ fn now_sec() -> i64 {
 
 fn io_engine_error(err: std::io::Error) -> EngineError {
     EngineError::invalid_input(format!("local storage error: {err}"))
+}
+
+/// Pure credential normalisation: both halves are stored and returned
+/// trimmed, so the hash passed to TDLib this run matches the keychain copy.
+fn trim_credentials(id: &str, hash: &str) -> Option<(String, String)> {
+    let id = id.trim();
+    let hash = hash.trim();
+    if id.is_empty() || hash.is_empty() {
+        None
+    } else {
+        Some((id.to_string(), hash.to_string()))
+    }
+}
+
+/// Pure receiver filter. An update applies only when it was received in the
+/// current restart epoch AND the current client is the one it came from.
+fn should_apply(
+    epoch_at_receive: u64,
+    current_epoch: u64,
+    cid: i32,
+    current_client: Option<i32>,
+) -> bool {
+    epoch_at_receive == current_epoch && current_client == Some(cid)
+}
+
+/// Map TDLib's AuthenticationCodeType onto the TL sentCodeType wire name
+/// and the code length it reports (0 when the variant carries no length).
+fn code_type_wire(kind: &enums::AuthenticationCodeType) -> (String, u32) {
+    use enums::AuthenticationCodeType as T;
+    match kind {
+        // A private Telegram message is the modern "app" code route.
+        T::TelegramMessage(v) => ("app".to_string(), v.length.max(0) as u32),
+        T::Sms(v) => ("sms".to_string(), v.length.max(0) as u32),
+        T::SmsWord(_) | T::SmsPhrase(_) => ("sms".to_string(), 0),
+        T::Call(v) => ("call".to_string(), v.length.max(0) as u32),
+        T::FlashCall(_) => ("flash_call".to_string(), 0),
+        T::MissedCall(v) => ("call".to_string(), v.length.max(0) as u32),
+        T::Fragment(v) => ("fragment_sms".to_string(), v.length.max(0) as u32),
+        T::FirebaseAndroid(v) => ("sms".to_string(), v.length.max(0) as u32),
+        T::FirebaseIos(v) => ("sms".to_string(), v.length.max(0) as u32),
+    }
+}
+
+/// Pure bounds for one local file slice. Clamped to the file's real length;
+/// an offset at or past EOF yields an empty range. limit is validated by
+/// the caller (the trait rejects non-positive limits).
+fn slice_bounds(file_len: i64, offset: i64, limit: i64) -> (i64, i64) {
+    let file_len = file_len.max(0);
+    let start = offset.min(file_len);
+    let end = offset.saturating_add(limit).min(file_len);
+    (start, end)
 }
 
 impl TdlibEngine {
@@ -108,7 +162,6 @@ impl TdlibEngine {
                 ..Default::default()
             })),
             client_id: Arc::new(Mutex::new(None)),
-            generation: Arc::new(AtomicU64::new(0)),
             receiver_started: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             handle,
@@ -120,7 +173,7 @@ impl TdlibEngine {
         // the api_id/api_hash Web K sends in auth params.
         if let Some((api_id, api_hash)) = engine.resolve_credentials() {
             if engine.start_client(&api_id, &api_hash).is_ok() {
-                engine.inner.lock().unwrap().has_credentials = true;
+                engine.inner.lock().unwrap_or_else(|p| p.into_inner()).has_credentials = true;
                 engine.clean_stale_prelogin();
             }
         }
@@ -133,9 +186,9 @@ impl TdlibEngine {
             std::env::var("TELEGRAM_API_HASH").ok(),
         );
         if let (Some(id), Some(hash)) = env_pair {
-            if !id.trim().is_empty() && !hash.trim().is_empty() {
-                let _ = self.secrets.set(SECRET_API_ID, id.trim());
-                let _ = self.secrets.set(SECRET_API_HASH, hash.trim());
+            if let Some((id, hash)) = trim_credentials(&id, &hash) {
+                let _ = self.secrets.set(SECRET_API_ID, &id);
+                let _ = self.secrets.set(SECRET_API_HASH, &hash);
                 return Some((id, hash));
             }
         }
@@ -193,7 +246,7 @@ impl TdlibEngine {
     }
 
     fn ensure_client(&self) -> EngineResult<i32> {
-        (*self.client_id.lock().unwrap())
+        (*self.client_id.lock().unwrap_or_else(|p| p.into_inner()))
             .ok_or_else(|| EngineError::not_ready("set api credentials first"))
     }
 
@@ -222,7 +275,7 @@ impl TdlibEngine {
             return Ok(());
         };
         let persisted = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             PersistedState {
                 settings: inner.settings.clone(),
                 auth_kind: inner.auth.kind_str().to_string(),
@@ -247,7 +300,14 @@ impl TdlibEngine {
         std::fs::create_dir_all(&account_dir).map_err(io_engine_error)?;
         std::fs::create_dir_all(&files_dir).map_err(io_engine_error)?;
         let client_id = tdlib_rs::create_client();
-        *self.client_id.lock().unwrap() = Some(client_id);
+        // Invalidate every update captured under the previous client and
+        // clear the startup-clean sentinel before the new client emits any.
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.auth_seen = false;
+            *self.client_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(client_id);
+        }
         self.running.store(true, Ordering::SeqCst);
         self.ensure_receiver();
         let result = self.run(functions::set_tdlib_parameters(
@@ -269,7 +329,7 @@ impl TdlibEngine {
         ));
         match result {
             Ok(()) => {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 if inner.auth == AuthState::WaitCredentials {
                     inner.auth = AuthState::WaitPhone;
                 }
@@ -278,7 +338,7 @@ impl TdlibEngine {
                 Ok(())
             }
             Err(err) => {
-                *self.client_id.lock().unwrap() = None;
+                *self.client_id.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 Err(err)
             }
         }
@@ -286,7 +346,9 @@ impl TdlibEngine {
 
     // One receiver thread for the engine lifetime: tdlib_rs::receive is
     // global across clients, so per-client threads would steal each
-    // other's updates. This thread filters by the current client id.
+    // other's updates. An update is applied only when both the restart
+    // epoch and the client id still match at apply time, so a restart
+    // cannot let a stale auth state land on the fresh client.
     fn ensure_receiver(&self) {
         if self.receiver_started.swap(true, Ordering::SeqCst) {
             return;
@@ -294,39 +356,74 @@ impl TdlibEngine {
         let inner = self.inner.clone();
         let clients = self.client_id.clone();
         let running = self.running.clone();
+        let receiver_started = self.receiver_started.clone();
         std::thread::spawn(move || {
             while running.load(Ordering::SeqCst) {
-                if let Some((update, cid)) = tdlib_rs::receive() {
-                    let current = *clients.lock().unwrap();
-                    if Some(cid) == current {
-                        handle_update(&inner, &update);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let epoch_at_receive = inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .epoch;
+                    if let Some((update, cid)) = tdlib_rs::receive() {
+                        let mut guard = inner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let current = *clients
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if should_apply(epoch_at_receive, guard.epoch, cid, current) {
+                            handle_update(&mut guard, &update);
+                        }
                     }
+                }));
+                if result.is_err() {
+                    // Fixed message only: an update payload can carry auth
+                    // data, so it is never logged.
+                    eprintln!("[tdlib] receiver dropped an update after a panic");
                 }
             }
+            receiver_started.store(false, Ordering::SeqCst);
         });
     }
 
     // TDLib authorization is single-mode: once a QR link is requested,
     // setAuthenticationPhoneNumber is rejected as unexpected (and QR is
     // rejected mid phone-code). Restarting the client on the same
-    // database is the supported switch; pre-login there is no session
-    // to lose.
+    // database is the supported switch. A Ready session is never wiped:
+    // the guard, epoch bump and client take all happen under one Inner
+    // lock, so a receiver-applied Ready cannot slip between check and wipe.
     fn restart_client(&self) -> EngineResult<i32> {
-        let (api_id, api_hash) = {
-            let inner = self.inner.lock().unwrap();
-            inner
+        let (api_id, api_hash, old) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.auth == AuthState::Ready {
+                return self.ensure_client();
+            }
+            let (api_id, api_hash) = inner
                 .creds
                 .clone()
-                .ok_or_else(|| EngineError::not_ready("set api credentials first"))?
+                .ok_or_else(|| EngineError::not_ready("set api credentials first"))?;
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.auth_seen = false;
+            inner.auth = AuthState::WaitCredentials;
+            inner.qr_link = None;
+            inner.qr_link_at = None;
+            // Lock order everywhere is Inner first, then client_id.
+            let old = self
+                .client_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            (api_id, api_hash, old)
         };
-        if let Some(old) = self.client_id.lock().unwrap().take() {
+        if let Some(old) = old {
             let _ = self.run(functions::close(old));
             std::thread::sleep(Duration::from_millis(300));
         }
         // Same-database restart restores the old authorization mode from
         // the binlog, so the switch still rejects the other route. The
-        // database only holds pre-login state at this point (no session
-        // exists until Ready), so wiping it is safe and deterministic.
+        // database only holds pre-login state here, so wiping it is safe
+        // and deterministic -- but it must really be gone before a new
+        // client is allowed to reopen it.
         let account_dir = self.db_dir.join(ACCOUNT_ID);
         for _ in 0..10 {
             if !account_dir.exists() {
@@ -335,11 +432,10 @@ impl TdlibEngine {
             let _ = std::fs::remove_dir_all(&account_dir);
             std::thread::sleep(Duration::from_millis(200));
         }
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.auth = AuthState::WaitCredentials;
-            inner.qr_link = None;
-            inner.qr_link_at = None;
+        if account_dir.exists() {
+            return Err(EngineError::invalid_input(
+                "could not clear the local login database; please reopen the app and try again",
+            ));
         }
         self.start_client(&api_id, &api_hash)?;
         self.wait_for_auth(|state| *state != AuthState::WaitCredentials);
@@ -393,7 +489,7 @@ impl TdlibEngine {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let (auth, seen, qr_link) = {
-                let inner = self.inner.lock().unwrap();
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     inner.auth.clone(),
                     inner.auth_seen,
@@ -420,7 +516,7 @@ impl TdlibEngine {
         };
         if let Ok(enums::User::User(user)) = self.run(functions::get_me(client_id)) {
             let name = name_of_user(&user);
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.self_user_id = Some(user.id);
             if !name.is_empty() {
                 inner.self_name = Some(name.clone());
@@ -433,14 +529,14 @@ impl TdlibEngine {
     }
 
     fn user_name(&self, user_id: i64) -> String {
-        if let Some(name) = self.inner.lock().unwrap().users.get(&user_id).cloned() {
+        if let Some(name) = self.inner.lock().unwrap_or_else(|p| p.into_inner()).users.get(&user_id).cloned() {
             return name;
         }
         if let Ok(client_id) = self.ensure_client() {
             if let Ok(enums::User::User(user)) = self.run(functions::get_user(user_id, client_id))
             {
                 let name = name_of_user(&user);
-                self.inner.lock().unwrap().users.insert(user_id, name.clone());
+                self.inner.lock().unwrap_or_else(|p| p.into_inner()).users.insert(user_id, name.clone());
                 return name;
             }
         }
@@ -450,7 +546,7 @@ impl TdlibEngine {
     fn resolve_authors(&self, messages: &[tt::Message]) {
         let mut missing: Vec<i64> = Vec::new();
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             for msg in messages {
                 if let enums::MessageSender::User(sender) = &msg.sender_id {
                     if !inner.users.contains_key(&sender.user_id)
@@ -467,7 +563,7 @@ impl TdlibEngine {
     }
 
     fn snapshot_names(&self) -> (HashMap<i64, String>, HashMap<i64, String>, Option<i64>) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut titles: HashMap<i64, String> = HashMap::new();
         for dialog in &inner.dialogs {
             if let Ok(chat_id) = dialog.chat_id.parse::<i64>() {
@@ -478,7 +574,7 @@ impl TdlibEngine {
     }
 
     fn cache_messages(&self, chat_id: &str, incoming: Vec<EngineMessage>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let entry = inner.messages.entry(chat_id.to_string()).or_default();
         for msg in incoming {
             match entry.iter_mut().find(|existing| existing.id == msg.id) {
@@ -490,7 +586,7 @@ impl TdlibEngine {
     }
 }
 
-fn handle_update(inner: &Arc<Mutex<Inner>>, update: &enums::Update) {
+fn handle_update(inner: &mut Inner, update: &enums::Update) {
     match update {
         enums::Update::AuthorizationState(u) => apply_auth_state(inner, &u.authorization_state),
         enums::Update::NewMessage(u) => {
@@ -502,8 +598,7 @@ fn handle_update(inner: &Arc<Mutex<Inner>>, update: &enums::Update) {
             // TDLib edited updates carry no content; flag the cached row.
             // Fresh text arrives on the next history or dialog load.
             let engine_id = engine_message_id(u.chat_id, u.message_id);
-            let mut guard = inner.lock().unwrap();
-            if let Some(list) = guard.messages.get_mut(&u.chat_id.to_string()) {
+            if let Some(list) = inner.messages.get_mut(&u.chat_id.to_string()) {
                 if let Some(m) = list.iter_mut().find(|m| m.id == engine_id) {
                     m.edited = true;
                 }
@@ -516,24 +611,22 @@ fn handle_update(inner: &Arc<Mutex<Inner>>, update: &enums::Update) {
                 .iter()
                 .map(|id| engine_message_id(u.chat_id, *id))
                 .collect();
-            if let Some(list) = inner.lock().unwrap().messages.get_mut(&chat_id) {
+            if let Some(list) = inner.messages.get_mut(&chat_id) {
                 list.retain(|m| !ids.contains(&m.id));
             }
         }
         enums::Update::NewChat(u) => {
             let (users, titles, self_id) = snapshot_from(inner);
             let dialog = map_dialog(&u.chat, &users, &titles, self_id);
-            let mut guard = inner.lock().unwrap();
-            match guard.dialogs.iter_mut().find(|d| d.chat_id == dialog.chat_id) {
+            match inner.dialogs.iter_mut().find(|d| d.chat_id == dialog.chat_id) {
                 Some(slot) => *slot = dialog,
-                None => guard.dialogs.push(dialog),
+                None => inner.dialogs.push(dialog),
             }
         }
         enums::Update::ChatTitle(u) => {
-            if let Some(mut guard) = find_dialog_mut(inner, &u.chat_id.to_string()) {
-                if let Some(d) = guard.dialogs.iter_mut().find(|d| d.chat_id == u.chat_id.to_string()) {
-                    d.title = u.title.clone();
-                }
+            let chat_id = u.chat_id.to_string();
+            if let Some(d) = inner.dialogs.iter_mut().find(|d| d.chat_id == chat_id) {
+                d.title = u.title.clone();
             }
         }
         enums::Update::ChatLastMessage(u) => {
@@ -544,74 +637,54 @@ fn handle_update(inner: &Arc<Mutex<Inner>>, update: &enums::Update) {
             }
         }
         enums::Update::ChatReadInbox(u) => {
-            if let Some(mut guard) = find_dialog_mut(inner, &u.chat_id.to_string()) {
-                if let Some(d) = guard.dialogs.iter_mut().find(|d| d.chat_id == u.chat_id.to_string()) {
-                    d.unread = u.unread_count.max(0) as u32;
-                    d.last_read = u.unread_count <= 0;
-                }
+            let chat_id = u.chat_id.to_string();
+            if let Some(d) = inner.dialogs.iter_mut().find(|d| d.chat_id == chat_id) {
+                d.unread = u.unread_count.max(0) as u32;
+                d.last_read = u.unread_count <= 0;
             }
         }
         enums::Update::ChatNotificationSettings(u) => {
             let muted = (u.notification_settings.mute_for as i64) > now_sec();
-            if let Some(mut guard) = find_dialog_mut(inner, &u.chat_id.to_string()) {
-                if let Some(d) = guard.dialogs.iter_mut().find(|d| d.chat_id == u.chat_id.to_string()) {
-                    d.muted = muted;
-                }
+            let chat_id = u.chat_id.to_string();
+            if let Some(d) = inner.dialogs.iter_mut().find(|d| d.chat_id == chat_id) {
+                d.muted = muted;
             }
         }
         enums::Update::User(u) => {
             let name = name_of_user(&u.user);
-            let mut guard = inner.lock().unwrap();
-            guard.users.insert(u.user.id, name.clone());
-            if guard.self_user_id == Some(u.user.id) && !name.is_empty() {
-                guard.self_name = Some(name);
+            inner.users.insert(u.user.id, name.clone());
+            if inner.self_user_id == Some(u.user.id) && !name.is_empty() {
+                inner.self_name = Some(name);
             }
         }
         enums::Update::UserStatus(u) => {
             let online = matches!(u.status, enums::UserStatus::Online(_));
-            if let Some(mut guard) = find_dialog_mut(inner, &u.user_id.to_string()) {
-                if let Some(d) = guard.dialogs.iter_mut().find(|d| d.chat_id == u.user_id.to_string()) {
-                    d.online = online;
-                }
+            let chat_id = u.user_id.to_string();
+            if let Some(d) = inner.dialogs.iter_mut().find(|d| d.chat_id == chat_id) {
+                d.online = online;
             }
         }
         _ => {}
     }
 }
 
-fn snapshot_from(
-    inner: &Arc<Mutex<Inner>>,
-) -> (HashMap<i64, String>, HashMap<i64, String>, Option<i64>) {
-    let guard = inner.lock().unwrap();
+fn snapshot_from(inner: &Inner) -> (HashMap<i64, String>, HashMap<i64, String>, Option<i64>) {
     let mut titles: HashMap<i64, String> = HashMap::new();
-    for dialog in &guard.dialogs {
+    for dialog in &inner.dialogs {
         if let Ok(chat_id) = dialog.chat_id.parse::<i64>() {
             titles.insert(chat_id, dialog.title.clone());
         }
     }
-    (guard.users.clone(), titles, guard.self_user_id)
+    (inner.users.clone(), titles, inner.self_user_id)
 }
 
-fn find_dialog_mut<'a>(
-    inner: &'a Arc<Mutex<Inner>>,
-    chat_id: &str,
-) -> Option<std::sync::MutexGuard<'a, Inner>> {
-    let guard = inner.lock().unwrap();
-    if guard.dialogs.iter().any(|d| d.chat_id == chat_id) {
-        Some(guard)
-    } else {
-        None
-    }
-}
-
-fn map_message_snapshot(msg: &tt::Message, inner: &Arc<Mutex<Inner>>) -> EngineMessage {
+fn map_message_snapshot(msg: &tt::Message, inner: &Inner) -> EngineMessage {
     let (users, titles, self_id) = snapshot_from(inner);
     map_message(msg, &users, &titles, self_id)
 }
 
-fn cache_message_snapshot(inner: &Arc<Mutex<Inner>>, mapped: &EngineMessage) {
-    let mut guard = inner.lock().unwrap();
-    let entry = guard.messages.entry(mapped.chat_id.clone()).or_default();
+fn cache_message_snapshot(inner: &mut Inner, mapped: &EngineMessage) {
+    let entry = inner.messages.entry(mapped.chat_id.clone()).or_default();
     match entry.iter_mut().find(|existing| existing.id == mapped.id) {
         Some(slot) => *slot = mapped.clone(),
         None => entry.push(mapped.clone()),
@@ -619,9 +692,8 @@ fn cache_message_snapshot(inner: &Arc<Mutex<Inner>>, mapped: &EngineMessage) {
     entry.sort_by_key(|m| (m.at, parse_engine_message_id(&m.id).map(|(_, id)| id).unwrap_or(0)));
 }
 
-fn touch_dialog_from_message(inner: &Arc<Mutex<Inner>>, mapped: &EngineMessage) {
-    let mut guard = inner.lock().unwrap();
-    if let Some(dialog) = guard.dialogs.iter_mut().find(|d| d.chat_id == mapped.chat_id) {
+fn touch_dialog_from_message(inner: &mut Inner, mapped: &EngineMessage) {
+    if let Some(dialog) = inner.dialogs.iter_mut().find(|d| d.chat_id == mapped.chat_id) {
         dialog.last_text = mapped.text.clone();
         dialog.last_at = mapped.at;
         dialog.last_from_me = mapped.from_me;
@@ -631,69 +703,75 @@ fn touch_dialog_from_message(inner: &Arc<Mutex<Inner>>, mapped: &EngineMessage) 
     }
 }
 
-fn apply_auth_state(inner: &Arc<Mutex<Inner>>, state: &enums::AuthorizationState) {
-    let mut guard = inner.lock().unwrap();
+fn apply_auth_state(inner: &mut Inner, state: &enums::AuthorizationState) {
     if !matches!(state, enums::AuthorizationState::WaitTdlibParameters) {
-        guard.auth_seen = true;
+        inner.auth_seen = true;
     }
     match state {
         enums::AuthorizationState::WaitTdlibParameters => {
-            if !guard.has_credentials {
-                guard.auth = AuthState::WaitCredentials;
+            if !inner.has_credentials {
+                inner.auth = AuthState::WaitCredentials;
             }
         }
         enums::AuthorizationState::WaitPhoneNumber => {
-            guard.auth = AuthState::WaitPhone;
-            guard.qr_link = None;
-            guard.qr_link_at = None;
+            inner.auth = AuthState::WaitPhone;
+            inner.qr_link = None;
+            inner.qr_link_at = None;
         }
         enums::AuthorizationState::WaitCode(wait) => {
             let info = &wait.code_info;
             let masked = if info.phone_number.trim().is_empty() {
-                guard.phone_masked.clone().unwrap_or_default()
+                inner.phone_masked.clone().unwrap_or_default()
             } else {
                 mask_phone(&info.phone_number)
             };
-            guard.phone_masked = Some(masked.clone());
-            guard.auth = AuthState::WaitCode {
+            let (code_type, code_length) = code_type_wire(&info.r#type);
+            inner.phone_masked = Some(masked.clone());
+            inner.auth = AuthState::WaitCode {
                 phone_masked: masked,
                 resend_in_sec: info.timeout.max(0) as u32,
+                code_type,
+                code_length,
             };
-            guard.qr_link = None;
-            guard.qr_link_at = None;
+            inner.qr_link = None;
+            inner.qr_link_at = None;
         }
         enums::AuthorizationState::WaitOtherDeviceConfirmation(wait) => {
-            guard.auth = AuthState::WaitPhone;
-            guard.qr_link = Some(wait.link.clone());
-            guard.qr_link_at = Some(Instant::now());
+            inner.auth = AuthState::WaitPhone;
+            inner.qr_link = Some(wait.link.clone());
+            inner.qr_link_at = Some(Instant::now());
         }
         enums::AuthorizationState::WaitPassword(_) => {
-            guard.auth = AuthState::WaitPassword;
+            inner.auth = AuthState::WaitPassword;
         }
         enums::AuthorizationState::Ready => {
-            guard.auth = AuthState::Ready;
-            guard.qr_link = None;
-            guard.qr_link_at = None;
+            inner.auth = AuthState::Ready;
+            inner.qr_link = None;
+            inner.qr_link_at = None;
         }
         enums::AuthorizationState::LoggingOut => {
-            guard.auth = AuthState::LoggingOut;
+            inner.auth = AuthState::LoggingOut;
         }
         enums::AuthorizationState::Closing | enums::AuthorizationState::Closed => {
-            guard.auth = AuthState::Closed;
+            inner.auth = AuthState::Closed;
         }
         enums::AuthorizationState::WaitEmailAddress(_) => {
-            guard.auth = AuthState::WaitPhone;
+            inner.auth = AuthState::WaitPhone;
         }
         enums::AuthorizationState::WaitEmailCode(wait) => {
-            guard.auth = AuthState::WaitCode {
+            inner.auth = AuthState::WaitCode {
                 phone_masked: wait.code_info.email_address_pattern.clone(),
                 resend_in_sec: 0,
+                code_type: "email_code".to_string(),
+                code_length: wait.code_info.length.max(0) as u32,
             };
         }
         enums::AuthorizationState::WaitRegistration(_) => {
-            guard.auth = AuthState::WaitCode {
-                phone_masked: guard.phone_masked.clone().unwrap_or_default(),
+            inner.auth = AuthState::WaitCode {
+                phone_masked: inner.phone_masked.clone().unwrap_or_default(),
                 resend_in_sec: 0,
+                code_type: "app".to_string(),
+                code_length: 0,
             };
         }
         _ => {}
@@ -974,7 +1052,7 @@ impl Engine for TdlibEngine {
     fn credentials_set(&self, api_id: &str, api_hash: &str) -> EngineResult<CredentialsResponse> {
         let api_id = validate_api_id(api_id)?;
         let api_hash = validate_api_hash(api_hash)?;
-        if self.client_id.lock().unwrap().is_some() {
+        if self.client_id.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
             return Err(EngineError::not_ready("credentials already set"));
         }
         self.secrets
@@ -986,6 +1064,10 @@ impl Engine for TdlibEngine {
         }
         self.start_client(&api_id, &api_hash)?;
         self.wait_for_auth(|state| *state != AuthState::WaitCredentials);
+        // The keychain may have lost its entries while the TDLib database
+        // survived: this is the first client start of the launch, so run
+        // the same stale pre-login clean as the build path here.
+        self.clean_stale_prelogin();
         self.persist()?;
         Ok(CredentialsResponse {
             has_credentials: true,
@@ -993,7 +1075,7 @@ impl Engine for TdlibEngine {
     }
 
     fn auth_state_get(&self) -> EngineResult<AuthState> {
-        Ok(self.inner.lock().unwrap().auth.clone())
+        Ok(self.inner.lock().unwrap_or_else(|p| p.into_inner()).auth.clone())
     }
 
     fn auth_submit(&self, field: &str, value: &str) -> EngineResult<AuthState> {
@@ -1011,13 +1093,19 @@ impl Engine for TdlibEngine {
         match field {
             "phone" => {
                 let phone = validate_phone(value)?;
-                let client_id = if self.inner.lock().unwrap().qr_link.is_some() {
+                let has_qr_link = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .qr_link
+                    .is_some();
+                let client_id = if has_qr_link {
                     self.restart_client()?
                 } else {
                     client_id
                 };
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                     inner.phone_masked = Some(mask_phone(&phone));
                 }
                 self.run(functions::set_authentication_phone_number(
@@ -1054,7 +1142,7 @@ impl Engine for TdlibEngine {
     }
 
     fn auth_qr_link(&self) -> EngineResult<String> {
-        let client_id = match *self.client_id.lock().unwrap() {
+        let client_id = match *self.client_id.lock().unwrap_or_else(|p| p.into_inner()) {
             Some(id) => id,
             None => {
                 return Err(EngineError::new(
@@ -1063,10 +1151,14 @@ impl Engine for TdlibEngine {
                 ))
             }
         };
+        // A link cached before this request is stale: only one whose
+        // timestamp was advanced by a TDLib update after this point is
+        // safe to return early.
+        let requested_at = Instant::now();
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let (Some(link), Some(at)) = (&inner.qr_link, inner.qr_link_at) {
-                if at.elapsed() < QR_LINK_FRESH {
+                if at.elapsed() < QR_LINK_FRESH && at >= requested_at {
                     return Ok(link.clone());
                 }
             }
@@ -1077,7 +1169,14 @@ impl Engine for TdlibEngine {
             // handler answers SESSION_PASSWORD_NEEDED and Web K shows the
             // password card against this same client. Only a phone-flow
             // password wait (no QR link ever issued) counts as a switch.
-            Ok(AuthState::WaitPassword) => self.inner.lock().unwrap().qr_link.is_none(),
+            Ok(AuthState::WaitPassword) => {
+                // Guard is dropped before restart_client takes the lock.
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .qr_link
+                    .is_none()
+            }
             _ => false,
         };
         let client_id = if restart_for_phone_flow {
@@ -1089,26 +1188,41 @@ impl Engine for TdlibEngine {
             .block_on(functions::request_qr_code_authentication(vec![], client_id))
             .map_err(|err| EngineError::not_ready(err.message))?;
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut fallback: Option<String> = None;
         loop {
-            if let Some(link) = self.inner.lock().unwrap().qr_link.clone() {
-                return Ok(link);
+            {
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let (Some(link), Some(at)) = (&inner.qr_link, inner.qr_link_at) {
+                    if at >= requested_at {
+                        return Ok(link.clone());
+                    }
+                    fallback = Some(link.clone());
+                }
             }
             if Instant::now() >= deadline {
-                return Err(EngineError::not_ready("qr link not received yet"));
+                return fallback.ok_or_else(|| EngineError::not_ready("qr link not received yet"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
+    fn auth_qr_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .qr_link
+            .is_some()
+    }
+
     fn accounts_list(&self) -> EngineResult<Vec<AccountSummary>> {
         let needs_refresh = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.auth == AuthState::Ready && inner.self_name.is_none()
         };
         if needs_refresh {
             self.refresh_self();
         }
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.self_user_id.is_none() && inner.self_name.is_none() {
             return Ok(Vec::new());
         }
@@ -1136,13 +1250,13 @@ impl Engine for TdlibEngine {
             .delete(SECRET_API_HASH)
             .map_err(EngineError::keychain_unavailable)?;
         let _ = self.secrets.delete("tdlib_db_key");
-        if let Some(client_id) = self.client_id.lock().unwrap().take() {
+        if let Some(client_id) = self.client_id.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = self.run(functions::log_out(client_id));
             self.wait_for_auth(|state| *state == AuthState::Closed);
             let _ = self.run(functions::close(client_id));
         }
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.auth = AuthState::WaitCredentials;
             inner.qr_link = None;
             inner.qr_link_at = None;
@@ -1175,7 +1289,7 @@ impl Engine for TdlibEngine {
             fetched.extend(self.fetch_dialogs(archive_chat_list(), client_id)?);
         }
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.dialogs = fetched.clone();
         }
         Ok(fetched
@@ -1299,7 +1413,7 @@ impl Engine for TdlibEngine {
         let mapped = map_message(&msg, &users, &titles, self_id);
         self.cache_messages(chat_id, vec![mapped.clone()]);
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(dialog) = inner.dialogs.iter_mut().find(|d| d.chat_id == chat_id) {
                 dialog.last_text = mapped.text.clone();
                 dialog.last_at = mapped.at;
@@ -1354,7 +1468,7 @@ impl Engine for TdlibEngine {
             client_id,
         ))?;
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(list) = inner.messages.get_mut(&chat_i64.to_string()) {
                 list.retain(|m| m.id != message_id);
             }
@@ -1415,7 +1529,7 @@ impl Engine for TdlibEngine {
             .ok_or_else(|| EngineError::not_found("unknown message"))?;
         let client_id = self.ensure_ready()?;
         let currently_mine = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner
                 .messages
                 .get(&chat_i64.to_string())
@@ -1487,17 +1601,14 @@ impl Engine for TdlibEngine {
         let file = match response {
             enums::File::File(file) => file,
         };
+        // total_size keeps its TDLib meaning. Read bounds use the on-disk
+        // metadata capped by that advertised size, so a short local file
+        // yields a short part instead of a read_exact error.
         let total_size = if file.expected_size > 0 {
             file.expected_size
         } else {
             file.local.downloaded_size
         };
-        if offset >= total_size.max(0) {
-            return Ok(FileSlice {
-                bytes: Vec::new(),
-                total_size,
-            });
-        }
         use std::io::{Read, Seek, SeekFrom};
         let path = &file.local.path;
         if path.is_empty() {
@@ -1505,13 +1616,26 @@ impl Engine for TdlibEngine {
         }
         let mut handle = std::fs::File::open(path)
             .map_err(|err| EngineError::invalid_input(format!("open file: {err}")))?;
+        let file_len = handle
+            .metadata()
+            .map(|m| m.len().min(i64::MAX as u64) as i64)
+            .map_err(|err| EngineError::invalid_input(format!("stat file: {err}")))?
+            .min(total_size.max(0));
+        let (start, end) = slice_bounds(file_len, offset, limit);
+        if start >= end {
+            return Ok(FileSlice {
+                bytes: Vec::new(),
+                total_size,
+            });
+        }
         handle
-            .seek(SeekFrom::Start(offset as u64))
+            .seek(SeekFrom::Start(start as u64))
             .map_err(|err| EngineError::invalid_input(format!("seek file: {err}")))?;
-        let end = offset.saturating_add(limit).min(total_size.max(0));
-        let mut bytes = vec![0u8; (end - offset) as usize];
-        handle
-            .read_exact(&mut bytes)
+        let want = end - start;
+        let mut bytes = Vec::with_capacity(want as usize);
+        (&mut handle)
+            .take(want as u64)
+            .read_to_end(&mut bytes)
             .map_err(|err| EngineError::invalid_input(format!("read file: {err}")))?;
         Ok(FileSlice { bytes, total_size })
     }
@@ -1565,12 +1689,12 @@ impl Engine for TdlibEngine {
     }
 
     fn settings_get(&self) -> EngineResult<Settings> {
-        Ok(self.inner.lock().unwrap().settings.clone())
+        Ok(self.inner.lock().unwrap_or_else(|p| p.into_inner()).settings.clone())
     }
 
     fn settings_set(&self, patch: SettingsPatch) -> EngineResult<Settings> {
         let result = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(theme) = &patch.theme {
                 if !matches!(theme.as_str(), "system" | "light" | "dark") {
                     return Err(EngineError::invalid_input(
@@ -1601,7 +1725,7 @@ impl Engine for TdlibEngine {
 
     fn dialog_get(&self, chat_id: &str) -> EngineResult<Option<DialogSummary>> {
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(dialog) = inner.dialogs.iter().find(|d| d.chat_id == chat_id) {
                 return Ok(Some(dialog.clone()));
             }
@@ -1618,7 +1742,7 @@ impl Engine for TdlibEngine {
             }
             let (users, titles, self_id) = self.snapshot_names();
             let dialog = map_dialog(&chat, &users, &titles, self_id);
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             match inner.dialogs.iter_mut().find(|d| d.chat_id == dialog.chat_id) {
                 Some(slot) => *slot = dialog.clone(),
                 None => inner.dialogs.push(dialog.clone()),
@@ -1698,6 +1822,8 @@ mod tests {
             &AuthState::WaitCode {
                 phone_masked: String::new(),
                 resend_in_sec: 0,
+                code_type: String::new(),
+                code_length: 0,
             },
             true,
             None
@@ -1717,6 +1843,58 @@ mod tests {
         );
         let err = engine.auth_qr_link().unwrap_err();
         assert_eq!(err.code, "qr_unsupported");
+        assert!(
+            !engine.auth_qr_pending(),
+            "no QR link was issued, so wait_password is not QR-origin"
+        );
+    }
+
+    #[test]
+    fn should_apply_rejects_stale_epoch_and_client() {
+        assert!(should_apply(7, 7, 42, Some(42)), "current update applies");
+        assert!(!should_apply(6, 7, 42, Some(42)), "old epoch drops");
+        assert!(!should_apply(7, 7, 41, Some(42)), "old client drops");
+        assert!(!should_apply(7, 7, 42, None), "no current client drops");
+    }
+
+    #[test]
+    fn trim_credentials_normalises_both_halves() {
+        assert_eq!(
+            trim_credentials(" 1234567\n", " 0123456789abcdef0123456789abcdef \t"),
+            Some(("1234567".to_string(), "0123456789abcdef0123456789abcdef".to_string()))
+        );
+        assert_eq!(trim_credentials("  ", "hash"), None);
+        assert_eq!(trim_credentials("id", "  "), None);
+    }
+
+    #[test]
+    fn slice_bounds_clamps_to_file_length() {
+        assert_eq!(slice_bounds(100, 10, 5), (10, 15), "normal middle part");
+        assert_eq!(slice_bounds(100, 98, 10), (98, 100), "partial tail");
+        assert_eq!(slice_bounds(100, 120, 10), (100, 100), "offset past EOF is empty");
+        assert_eq!(slice_bounds(0, 0, 16), (0, 0), "empty file is empty");
+        // A zero limit is rejected by the caller; the pure helper still
+        // returns an empty range rather than panicking.
+        assert_eq!(slice_bounds(100, 10, 0), (10, 10));
+    }
+
+    #[test]
+    fn code_type_wire_maps_generated_variants() {
+        use tt::{
+            AuthenticationCodeTypeCall, AuthenticationCodeTypeFlashCall,
+            AuthenticationCodeTypeFragment, AuthenticationCodeTypeSms,
+            AuthenticationCodeTypeTelegramMessage,
+        };
+        let cases: Vec<(enums::AuthenticationCodeType, &str, u32)> = vec![
+            (enums::AuthenticationCodeType::TelegramMessage(AuthenticationCodeTypeTelegramMessage { length: 5 }), "app", 5),
+            (enums::AuthenticationCodeType::Sms(AuthenticationCodeTypeSms { length: 6 }), "sms", 6),
+            (enums::AuthenticationCodeType::Call(AuthenticationCodeTypeCall { length: 4 }), "call", 4),
+            (enums::AuthenticationCodeType::FlashCall(AuthenticationCodeTypeFlashCall { pattern: "x".into() }), "flash_call", 0),
+            (enums::AuthenticationCodeType::Fragment(AuthenticationCodeTypeFragment { url: "https://fragment.com".into(), length: 7 }), "fragment_sms", 7),
+        ];
+        for (kind, wire, length) in cases {
+            assert_eq!(code_type_wire(&kind), (wire.to_string(), length));
+        }
     }
 }
 

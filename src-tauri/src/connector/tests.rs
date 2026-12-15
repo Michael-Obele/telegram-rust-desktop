@@ -121,6 +121,22 @@ fn export_login_token_tells_webk_to_ask_for_cloud_password() {
 }
 
 #[test]
+fn send_code_shape_uses_engine_code_type_and_length() {
+    let engine = engine_for_setup("wait_phone");
+    let value = dispatch(
+        &engine,
+        "auth.sendCode",
+        json!({"phone_number": TEST_PHONE}),
+    )
+    .expect("sendCode");
+    assert_eq!(value["_"], "auth.sentCode");
+    assert_eq!(value["type"]["_"], "auth.sentCodeTypeApp");
+    assert_eq!(value["type"]["length"], 5);
+    assert_eq!(value["timeout"], 60);
+    assert_eq!(value["phone_number"], TEST_PHONE);
+}
+
+#[test]
 fn fixtures_cover_registry_and_dispatch_shapes() {
     let _guard = lock_send();
     let methods = registered_methods();

@@ -54,6 +54,10 @@ pub enum AuthState {
         phone_masked: String,
         #[serde(rename = "resendInSec")]
         resend_in_sec: u32,
+        #[serde(rename = "codeType")]
+        code_type: String,
+        #[serde(rename = "codeLength")]
+        code_length: u32,
     },
     WaitPassword,
     Ready,

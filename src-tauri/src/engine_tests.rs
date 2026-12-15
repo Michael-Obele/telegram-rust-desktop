@@ -82,6 +82,8 @@ fn auth_transition_happy_path_and_wrong_code_rejected() {
         AuthState::WaitCode {
             phone_masked,
             resend_in_sec,
+            code_type,
+            code_length,
         } => {
             assert!(phone_masked.ends_with("67"), "masked phone: {phone_masked}");
             assert!(
@@ -89,6 +91,8 @@ fn auth_transition_happy_path_and_wrong_code_rejected() {
                 "phone leaked: {phone_masked}"
             );
             assert_eq!(*resend_in_sec, 60);
+            assert_eq!(code_type, "app");
+            assert_eq!(*code_length, 5);
         }
         other => panic!("expected wait_code, got {other:?}"),
     }
@@ -602,11 +606,15 @@ fn contract_serialization_shapes() {
     let auth = AuthState::WaitCode {
         phone_masked: "+•••67".to_string(),
         resend_in_sec: 60,
+        code_type: "app".to_string(),
+        code_length: 5,
     };
     let value = serde_json::to_value(&auth).expect("auth json");
     assert_eq!(value["kind"], "wait_code");
     assert_eq!(value["phoneMasked"], "+•••67");
     assert_eq!(value["resendInSec"], 60);
+    assert_eq!(value["codeType"], "app");
+    assert_eq!(value["codeLength"], 5);
 
     let settings = Settings::default();
     let value = serde_json::to_value(&settings).expect("settings json");
@@ -649,7 +657,7 @@ fn auth_parity_wrong_state_resend_and_five_attempt_lockout() {
 
     let state = engine.auth_submit("phone", "+1 555 123 4567").expect("phone");
     let masked = match &state {
-        AuthState::WaitCode { phone_masked, resend_in_sec } => {
+        AuthState::WaitCode { phone_masked, resend_in_sec, .. } => {
             assert_eq!(*resend_in_sec, 60);
             phone_masked.clone()
         }
@@ -663,7 +671,7 @@ fn auth_parity_wrong_state_resend_and_five_attempt_lockout() {
     // Resend: field=phone in wait_code stays, preserves mask, resets timer;
     // the masked value itself is accepted (ignored beyond non-empty).
     let resent = engine.auth_submit("phone", &masked).expect("resend");
-    assert_eq!(resent, AuthState::WaitCode { phone_masked: masked.clone(), resend_in_sec: 60 });
+    assert_eq!(resent, AuthState::WaitCode { phone_masked: masked.clone(), resend_in_sec: 60, code_type: "app".to_string(), code_length: 5 });
 
     // Four wrong codes stay in wait_code; the fifth locks back to wait_phone.
     for _ in 0..4 {
