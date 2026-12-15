@@ -19,6 +19,7 @@
 //! updates.getDifference, updates.getChannelDifference and its
 //! channels.getDifference alias (Web K invokes the updates.* name,
 //! apiUpdatesManager.ts:543; the channels.* row is the spec shorthand).
+//! Media slice adds 1 (26 total): upload.getFile (downloadFile + part read).
 //!
 //! Error shape (picked, see RpcError): a rejected tl_invoke serialises as
 //! {error_code, error_message, code, type, message}. error_code/error_message
@@ -188,6 +189,8 @@ pub static REGISTRY: &[(&str, Handler)] = &[
     ("channels.getFullChannel", handlers::channels_get_full_channel),
     ("messages.getFullChat", handlers::messages_get_full_chat),
     ("messages.getPeerSettings", handlers::messages_get_peer_settings),
+    // Media bytes: upload.getFile parts served from the engine's file_slice.
+    ("upload.getFile", handlers::upload_get_file),
 ];
 
 /// Method names in REGISTRY order (used by tests to require a fixture each).

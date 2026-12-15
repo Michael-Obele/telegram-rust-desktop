@@ -318,11 +318,76 @@ fn media_id_for(message: &EngineMessage) -> i64 {
     ))
 }
 
-/// Placeholder TL media for engine media rows. The mock carries only a
-/// kind + label (CONTRACT.md: no binary), so photos become photoEmpty
-/// and documents documentEmpty with deterministic ids. Nothing here is
-/// downloadable; upload.getFile is a later batch.
+/// TL media for an engine media row.
+///
+/// When the media carries a real TDLib file id, emit a downloadable TL photo
+/// or document: the id is the TDLib local file id, which doubles as the
+/// fake reference volume_id upload.getFile reads. When there is no file id
+/// (MockEngine, which carries only kind + label), keep the historical
+/// photoEmpty/documentEmpty shapes byte-identical.
 fn media_object_for(message: &EngineMessage) -> Option<Value> {
+    if let Some(file_id) = message.media.file_id {
+        let file_size = message.media.file_size.unwrap_or(0);
+        // The fake file_reference is empty: TDLib has no file_reference.
+        // Web K still builds its InputFileLocation from photo.id / doc.id.
+        let fake_location = json!({
+            "_": "inputFileLocation",
+            "volume_id": file_id,
+            "local_id": 0,
+            "secret": 0,
+            "file_reference": [],
+        });
+        return match message.media.kind.as_str() {
+            "photo" => Some(json!({
+                "_": "messageMediaPhoto",
+                "pFlags": {},
+                "photo": {
+                    "_": "photo",
+                    "pFlags": {},
+                    "id": file_id,
+                    "access_hash": 0,
+                    "file_reference": [],
+                    "date": 0,
+                    "dc_id": 0,
+                    "sizes": [{
+                        "_": "photoSize",
+                        "type": "s",
+                        "w": 0,
+                        "h": 0,
+                        "size": file_size,
+                        "location": fake_location,
+                    }],
+                },
+            })),
+            "video" | "voice" | "file" => {
+                let p_flags = if message.media.kind == "voice" {
+                    json!({"voice": true})
+                } else {
+                    json!({})
+                };
+                Some(json!({
+                    "_": "messageMediaDocument",
+                    "pFlags": p_flags,
+                    "document": {
+                        "_": "document",
+                        "pFlags": {},
+                        "id": file_id,
+                        "access_hash": 0,
+                        "file_reference": [],
+                        "date": 0,
+                        "dc_id": 0,
+                        "file_name": message.media.label.as_deref().unwrap_or(""),
+                        "mime_type": "",
+                        "size": file_size,
+                        "thumbs": [],
+                        "thumb": Value::Null,
+                        "attributes": [],
+                    },
+                }))
+            }
+            _ => Some(json!({"_": "messageMediaUnsupported"})),
+        };
+    }
     match message.media.kind.as_str() {
         "none" => None,
         "photo" => Some(json!({

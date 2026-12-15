@@ -1229,3 +1229,89 @@ pub fn messages_get_peer_settings(engine: &dyn Engine, params: &Value) -> Result
         "users": users,
     }))
 }
+
+/// Standard base64 (RFC 4648) encoder for upload.getFile.bytes. Kept local
+/// so no new dependency enters Cargo.toml: Tauri args are JSON, so the shim
+/// carries byte fields as {__b64: "..."} and decodes to Uint8Array on the JS
+/// side (CONNECTOR-SEAM.md section 10.3).
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | bytes[i + 2] as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push_str("==");
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Read an id field that Web K may send as a JSON number or decimal string
+/// (TL longs travel as strings, CONNECTOR-SEAM.md section 10.3).
+fn id_i64(value: Option<&Value>) -> Option<i64> {
+    value.and_then(parse_i64_value).or_else(|| {
+        value
+            .and_then(Value::as_str)
+            .and_then(|text| text.trim().parse::<i64>().ok())
+    })
+}
+
+/// upload.getFile: params {location, offset, limit}. The location is the
+/// fake reference Web K mints from photo.id / document.id; our minted ids are
+/// TDLib local file ids, so volume_id is the primary field and id is its
+/// Web-K-emitted alias (both carry the same value). offset/limit are clamped
+/// to a non-negative offset and a 1..=1 MiB part: Web K requests 512 KiB
+/// parts, and clamping (rather than erroring) keeps oversized or empty parts
+/// harmless. Result is TL upload.file; bytes are {__b64} encoded for the
+/// tl_invoke JSON boundary (the shim decodes them back to Uint8Array).
+pub fn upload_get_file(engine: &dyn Engine, params: &Value) -> Result<Value, RpcError> {
+    let params = as_object(params)?;
+    let location = params
+        .get("location")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::bad_request_detail("LOCATION_INVALID", "missing location"))?;
+    let file_id = id_i64(location.get("volume_id"))
+        .or_else(|| id_i64(location.get("id")))
+        .or_else(|| id_i64(location.get("local_id")))
+        .ok_or_else(|| {
+            RpcError::bad_request_detail("LOCATION_INVALID", "missing volume_id in location")
+        })?;
+    let offset = id_i64(params.get("offset"))
+        .ok_or_else(|| RpcError::bad_request_detail("INVALID_PARAMS", "missing offset"))?;
+    if offset < 0 {
+        return Err(RpcError::bad_request_detail(
+            "INVALID_PARAMS",
+            "offset must be non-negative",
+        ));
+    }
+    let raw_limit = id_i64(params.get("limit"))
+        .ok_or_else(|| RpcError::bad_request_detail("INVALID_PARAMS", "missing limit"))?;
+    let limit = raw_limit.clamp(1, 1024 * 1024);
+    let slice = engine
+        .file_slice(file_id, offset, limit)
+        .map_err(|err| map_engine_error(err, Some("LOCATION_INVALID")))?;
+    // upload.file has no size field in layer.d.ts (only upload.webFile does);
+    // Web K takes the size from the request's DownloadOptions, not the reply.
+    Ok(json!({
+        "_": "upload.file",
+        "type": {"_": "storage.fileUnknown"},
+        "mtime": now_sec(),
+        "bytes": {"__b64": b64_encode(&slice.bytes)},
+    }))
+}

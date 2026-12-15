@@ -161,6 +161,11 @@ pub struct Media {
     pub kind: String,
     pub label: Option<String>,
     pub duration_sec: Option<u32>,
+    /// TDLib file id (cast from tdlib-rs i32) when the media has a real
+    /// downloadable file. MockEngine messages leave this as None.
+    pub file_id: Option<i64>,
+    /// Best-known byte size for that file (exact size, else expected size).
+    pub file_size: Option<i64>,
 }
 
 impl Media {
@@ -169,6 +174,8 @@ impl Media {
             kind: "none".to_string(),
             label: None,
             duration_sec: None,
+            file_id: None,
+            file_size: None,
         }
     }
     pub fn photo(label: impl Into<String>) -> Self {
@@ -176,6 +183,8 @@ impl Media {
             kind: "photo".to_string(),
             label: Some(label.into()),
             duration_sec: None,
+            file_id: None,
+            file_size: None,
         }
     }
     pub fn video(label: impl Into<String>, duration_sec: u32) -> Self {
@@ -183,6 +192,8 @@ impl Media {
             kind: "video".to_string(),
             label: Some(label.into()),
             duration_sec: Some(duration_sec),
+            file_id: None,
+            file_size: None,
         }
     }
     pub fn voice(label: impl Into<String>, duration_sec: u32) -> Self {
@@ -190,6 +201,8 @@ impl Media {
             kind: "voice".to_string(),
             label: Some(label.into()),
             duration_sec: Some(duration_sec),
+            file_id: None,
+            file_size: None,
         }
     }
     pub fn file(label: impl Into<String>) -> Self {
@@ -197,8 +210,28 @@ impl Media {
             kind: "file".to_string(),
             label: Some(label.into()),
             duration_sec: None,
+            file_id: None,
+            file_size: None,
         }
     }
+    /// Attach the TDLib file identity extracted from a real message's media.
+    /// The file_size argument is the best-known size (exact when known, else
+    /// expected).
+    pub fn with_file(mut self, file_id: i64, file_size: Option<i64>) -> Self {
+        self.file_id = Some(file_id);
+        self.file_size = file_size;
+        self
+    }
+}
+
+/// One upload.getFile part: the bytes in [offset, offset+limit) plus the
+/// file's total length. Both engines return the same shape so the connector
+/// handler is engine-agnostic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSlice {
+    pub bytes: Vec<u8>,
+    pub total_size: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,7 +11,7 @@ use crate::engine::{
 use crate::secrets::{KeyringSecretStore, SecretStore, SECRET_API_HASH, SECRET_API_ID};
 use crate::types::{
     AccountSummary, AuthState, CredentialsResponse, DeleteOutcome, DialogSummary,
-    DownloadStartResponse, EngineError, EngineInfo, EngineResult, LogoutResponse, Media,
+    DownloadStartResponse, EngineError, EngineInfo, EngineResult, FileSlice, LogoutResponse, Media,
     Message as EngineMessage, OkResponse, PersistedState, Reaction, SearchResult, Settings,
     SettingsPatch,
 };
@@ -816,12 +816,56 @@ fn map_dialog(
     }
 }
 
+/// Pure extraction of a media file's identity from a TDLib message content.
+/// No client access, so it is unit-testable without a live TDLib login.
+/// Returns (file id, best-known size); both None when the content has no file.
+pub(crate) fn media_file_ref(content: &enums::MessageContent) -> (Option<i64>, Option<i64>) {
+    match content {
+        enums::MessageContent::MessagePhoto(c) => c
+            .photo
+            .sizes
+            .iter()
+            .max_by_key(|size| size.photo.size.max(size.photo.expected_size))
+            .map(|size| file_identity(&size.photo, false))
+            .unwrap_or((None, None)),
+        enums::MessageContent::MessageVideo(c) => file_identity(&c.video.video, true),
+        enums::MessageContent::MessageDocument(c) => file_identity(&c.document.document, false),
+        enums::MessageContent::MessageAnimation(c) => file_identity(&c.animation.animation, false),
+        enums::MessageContent::MessageVoiceNote(c) => file_identity(&c.voice_note.voice, false),
+        enums::MessageContent::MessageAudio(c) => file_identity(&c.audio.audio, false),
+        enums::MessageContent::MessageSticker(c) => file_identity(&c.sticker.sticker, false),
+        _ => (None, None),
+    }
+}
+
+/// Map a TDLib File onto (id, size). When prefer_expected is set the expected
+/// size wins over the exact size (videos often know only the expected size
+/// until the download completes); otherwise the exact size wins (photos).
+/// Falls back to the downloaded prefix size when neither is known.
+fn file_identity(file: &tt::File, prefer_expected: bool) -> (Option<i64>, Option<i64>) {
+    let size = if prefer_expected && file.expected_size > 0 {
+        file.expected_size
+    } else if file.size > 0 {
+        file.size
+    } else if file.expected_size > 0 {
+        file.expected_size
+    } else {
+        file.local.downloaded_size
+    };
+    (Some(file.id as i64), Some(size))
+}
+
 fn map_message(
     msg: &tt::Message,
     users: &HashMap<i64, String>,
     titles: &HashMap<i64, String>,
     self_user_id: Option<i64>,
 ) -> EngineMessage {
+    let (file_id, file_size) = media_file_ref(&msg.content);
+    let with_file = |media: Media| match file_id {
+        Some(id) => media.with_file(id, file_size),
+        None => media,
+    };
     let (text, media) = match &msg.content {
         enums::MessageContent::MessageText(content) => (content.text.text.clone(), Media::none()),
         enums::MessageContent::MessagePhoto(content) => {
@@ -831,28 +875,37 @@ fn map_message(
                 .last()
                 .map(|size| format!("Photo {}x{}", size.width, size.height))
                 .unwrap_or_else(|| "Photo".to_string());
-            (content.caption.text.clone(), Media::photo(label))
+            (
+                content.caption.text.clone(),
+                with_file(Media::photo(label)),
+            )
         }
         enums::MessageContent::MessageVideo(content) => (
             content.caption.text.clone(),
-            Media::video(
+            with_file(Media::video(
                 content.video.file_name.clone(),
                 content.video.duration.max(0) as u32,
-            ),
+            )),
         ),
         enums::MessageContent::MessageDocument(content) => (
             content.caption.text.clone(),
-            Media::file(content.document.file_name.clone()),
+            with_file(Media::file(content.document.file_name.clone())),
         ),
         enums::MessageContent::MessageAnimation(content) => (
             content.caption.text.clone(),
-            Media::video(content.animation.file_name.clone(), 0),
+            with_file(Media::video(content.animation.file_name.clone(), 0)),
         ),
         enums::MessageContent::MessageVoiceNote(content) => (
             String::new(),
-            Media::voice("Voice message", content.voice_note.duration.max(0) as u32),
+            with_file(Media::voice(
+                "Voice message",
+                content.voice_note.duration.max(0) as u32,
+            )),
         ),
-        enums::MessageContent::MessageSticker(_) => (String::new(), Media::file("Sticker")),
+        enums::MessageContent::MessageSticker(_) => (
+            String::new(),
+            with_file(Media::file("Sticker")),
+        ),
         _ => (String::new(), Media::file("Attachment")),
     };
     let author = if msg.is_outgoing {
@@ -1412,6 +1465,55 @@ impl Engine for TdlibEngine {
         Err(EngineError::not_found(
             "media download arrives with the media milestone",
         ))
+    }
+
+    fn file_slice(&self, file_id: i64, offset: i64, limit: i64) -> EngineResult<FileSlice> {
+        if file_id <= 0 || offset < 0 || limit <= 0 {
+            return Err(EngineError::invalid_input(
+                "file_id and limit must be positive; offset must be non-negative",
+            ));
+        }
+        // A client is required (credentials set), but login is not: media may
+        // be fetched while the auth state is still being resolved.
+        let client_id = self.ensure_client()?;
+        let response = self.run(functions::download_file(
+            file_id as i32,
+            32,
+            0,
+            0,
+            true,
+            client_id,
+        ))?;
+        let file = match response {
+            enums::File::File(file) => file,
+        };
+        let total_size = if file.expected_size > 0 {
+            file.expected_size
+        } else {
+            file.local.downloaded_size
+        };
+        if offset >= total_size.max(0) {
+            return Ok(FileSlice {
+                bytes: Vec::new(),
+                total_size,
+            });
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let path = &file.local.path;
+        if path.is_empty() {
+            return Err(EngineError::not_found("downloaded file has no local path"));
+        }
+        let mut handle = std::fs::File::open(path)
+            .map_err(|err| EngineError::invalid_input(format!("open file: {err}")))?;
+        handle
+            .seek(SeekFrom::Start(offset as u64))
+            .map_err(|err| EngineError::invalid_input(format!("seek file: {err}")))?;
+        let end = offset.saturating_add(limit).min(total_size.max(0));
+        let mut bytes = vec![0u8; (end - offset) as usize];
+        handle
+            .read_exact(&mut bytes)
+            .map_err(|err| EngineError::invalid_input(format!("read file: {err}")))?;
+        Ok(FileSlice { bytes, total_size })
     }
 
     fn media_cancel(&self, _transfer_id: &str) -> EngineResult<OkResponse> {

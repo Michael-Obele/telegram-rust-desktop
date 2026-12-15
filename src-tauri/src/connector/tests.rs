@@ -126,8 +126,8 @@ fn fixtures_cover_registry_and_dispatch_shapes() {
     let methods = registered_methods();
     assert_eq!(
         methods.len(),
-        25,
-        "registry size (batch 1: 8, C4: +3, C4-open: +9, forge fix: +4, QR mock: +1)"
+        26,
+        "registry size (batch 1: 8, C4: +3, C4-open: +9, forge fix: +4, QR mock: +1, media slice: +1)"
     );
     // No missing or stray fixture files.
     let mut stems: HashSet<String> = HashSet::new();
@@ -1129,3 +1129,185 @@ fn get_dialogs_limit_offset_slice() {
     assert_eq!(all["_"], "messages.dialogs", "untruncated page is plain dialogs");
     assert_eq!(all["dialogs"].as_array().expect("dialogs").len() as i64, total);
 }
+
+/// Minimal RFC 4648 decoder for asserting the {__b64} wire field in tests.
+fn decode_b64(text: &str) -> Vec<u8> {
+    fn digit(byte: u8) -> u8 {
+        match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => 0,
+            other => panic!("bad base64 byte {other}"),
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let n = ((digit(bytes[i]) as u32) << 18)
+            | ((digit(bytes[i + 1]) as u32) << 12)
+            | ((digit(bytes[i + 2]) as u32) << 6)
+            | digit(bytes[i + 3]) as u32;
+        out.push((n >> 16) as u8);
+        if bytes[i + 2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if bytes[i + 3] != b'=' {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    out
+}
+
+#[test]
+fn mock_file_slice_is_deterministic_and_clamps() {
+    let engine = test_engine();
+    let first = engine.file_slice(77, 0, 8).expect("direct slice");
+    let second = engine.file_slice(77, 0, 8).expect("repeat slice");
+    assert_eq!(first.total_size, 1024 * 1024, "virtual file is 1 MiB");
+    assert_eq!(first.bytes.len(), 8);
+    assert_eq!(first.bytes, second.bytes, "same absolute position is stable");
+
+    let part = dispatch(
+        &engine,
+        "upload.getFile",
+        json!({
+            "location": {"volume_id": 77, "local_id": 0, "secret": 0},
+            "offset": 10,
+            "limit": 5,
+        }),
+    )
+    .expect("part dispatch");
+    assert_eq!(part["_"], "upload.file");
+    assert_eq!(part["type"]["_"], "storage.fileUnknown");
+    let expected = engine.file_slice(77, 10, 5).expect("expected part");
+    assert_eq!(decode_b64(part["bytes"]["__b64"].as_str().expect("b64")), expected.bytes);
+
+    // Offset beyond the end is an empty part, not an error.
+    let past = dispatch(
+        &engine,
+        "upload.getFile",
+        json!({
+            "location": {"id": "77"},
+            "offset": 1024 * 1024 + 10,
+            "limit": 5,
+        }),
+    )
+    .expect("past-end dispatch");
+    assert_eq!(decode_b64(past["bytes"]["__b64"].as_str().expect("b64")), Vec::<u8>::new());
+
+    // A zero limit is clamped to one byte (Web K always sends >0).
+    let zero = dispatch(
+        &engine,
+        "upload.getFile",
+        json!({"location": {"volume_id": 77}, "offset": 0, "limit": 0}),
+    )
+    .expect("zero-limit dispatch");
+    assert_eq!(decode_b64(zero["bytes"]["__b64"].as_str().expect("b64")).len(), 1);
+
+    // Negative offset is rejected with a TL-shaped error.
+    let err = dispatch(
+        &engine,
+        "upload.getFile",
+        json!({"location": {"volume_id": 77}, "offset": -1, "limit": 5}),
+    )
+    .expect_err("negative offset");
+    assert_eq!(err.error_type(), "INVALID_PARAMS");
+}
+
+#[test]
+fn media_file_ref_extracts_file_identity_from_content() {
+    use tdlib_rs::{enums, types as tt};
+
+    let file = |id: i32, size: i64| tt::File {
+        id,
+        size,
+        ..Default::default()
+    };
+
+    let photo = tt::MessagePhoto {
+        photo: tt::Photo {
+            sizes: vec![
+                tt::PhotoSize {
+                    photo: file(11, 100),
+                    width: 10,
+                    height: 10,
+                    ..Default::default()
+                },
+                tt::PhotoSize {
+                    photo: file(12, 900),
+                    width: 90,
+                    height: 90,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::tdlib_engine::media_file_ref(&enums::MessageContent::MessagePhoto(photo)),
+        (Some(12), Some(900)),
+        "largest photo size wins"
+    );
+
+    let video = tt::MessageVideo {
+        video: tt::Video {
+            duration: 1,
+            width: 2,
+            height: 3,
+            file_name: String::new(),
+            mime_type: String::new(),
+            has_stickers: false,
+            supports_streaming: false,
+            minithumbnail: None,
+            thumbnail: None,
+            video: tt::File {
+                id: 22,
+                size: 50,
+                expected_size: 500,
+                ..Default::default()
+            },
+        },
+        alternative_videos: Vec::new(),
+        storyboards: Vec::new(),
+        cover: None,
+        start_timestamp: 0,
+        caption: Default::default(),
+        show_caption_above_media: false,
+        has_spoiler: false,
+        is_secret: false,
+    };
+    assert_eq!(
+        crate::tdlib_engine::media_file_ref(&enums::MessageContent::MessageVideo(video)),
+        (Some(22), Some(500)),
+        "expected_size wins for video"
+    );
+
+    let document = tt::MessageDocument {
+        document: tt::Document {
+            file_name: String::new(),
+            mime_type: String::new(),
+            minithumbnail: None,
+            thumbnail: None,
+            document: file(33, 700),
+        },
+        caption: Default::default(),
+    };
+    assert_eq!(
+        crate::tdlib_engine::media_file_ref(&enums::MessageContent::MessageDocument(document)),
+        (Some(33), Some(700))
+    );
+
+    let empty_photo = tt::MessagePhoto::default();
+    assert_eq!(
+        crate::tdlib_engine::media_file_ref(&enums::MessageContent::MessagePhoto(empty_photo)),
+        (None, None),
+        "no sizes means no file identity"
+    );
+}
+

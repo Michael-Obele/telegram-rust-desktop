@@ -46,6 +46,9 @@ pub trait Engine: Send + Sync {
     fn message_forward(&self, message_id: &str, to_chat_id: &str) -> EngineResult<Message>;
     fn message_toggle_reaction(&self, message_id: &str, emoji: &str) -> EngineResult<Message>;
     fn media_download(&self, message_id: &str) -> EngineResult<DownloadStartResponse>;
+    /// Read one upload.getFile part from a file id minted by this engine.
+    /// Both engines share this shape; the connector handler is engine-agnostic.
+    fn file_slice(&self, file_id: i64, offset: i64, limit: i64) -> EngineResult<FileSlice>;
     fn media_cancel(&self, transfer_id: &str) -> EngineResult<OkResponse>;
     fn is_transfer_cancelled(&self, transfer_id: &str) -> bool;
     fn search_messages(
@@ -781,6 +784,17 @@ fn make_snippet(text: &str, query: &str) -> String {
     snippet
 }
 
+/// Deterministic byte for one absolute position in the mock virtual file.
+/// splitmix64-style mixing: the same position always yields the same byte,
+/// so a part can be requested on its own and slices are stable across calls.
+/// This is demo data, never real media bytes.
+fn mock_file_byte(position: i64) -> u8 {
+    let mut z = (position as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) as u8
+}
+
 impl Engine for MockEngine {
     fn engine_info(&self) -> EngineResult<EngineInfo> {
         Ok(EngineInfo {
@@ -1152,6 +1166,28 @@ impl Engine for MockEngine {
         inner.transfers.insert(transfer_id.clone(), message_id);
         inner.cancelled_transfers.remove(&transfer_id);
         Ok(DownloadStartResponse { transfer_id })
+    }
+
+    fn file_slice(&self, file_id: i64, offset: i64, limit: i64) -> EngineResult<FileSlice> {
+        // Any id addresses the same 1 MiB virtual file: it exists only to
+        // exercise the part pipeline, so no per-id storage is needed.
+        let _ = file_id;
+        if offset < 0 || limit < 0 {
+            return Err(EngineError::invalid_input(
+                "offset and limit must be non-negative",
+            ));
+        }
+        const TOTAL: i64 = 1024 * 1024;
+        let end = offset.saturating_add(limit).min(TOTAL);
+        let bytes = if offset >= TOTAL {
+            Vec::new()
+        } else {
+            (offset..end).map(mock_file_byte).collect()
+        };
+        Ok(FileSlice {
+            bytes,
+            total_size: TOTAL,
+        })
     }
 
     fn media_cancel(&self, transfer_id: &str) -> EngineResult<OkResponse> {

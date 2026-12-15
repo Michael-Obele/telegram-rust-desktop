@@ -1,0 +1,22 @@
+{
+  "method": "upload.getFile",
+  "setup": "ready",
+  "request": {
+    "location": {
+      "_": "inputFileLocation",
+      "volume_id": 4242,
+      "local_id": 0,
+      "secret": 0,
+      "file_reference": []
+    },
+    "offset": 10,
+    "limit": 5
+  },
+  "expect_tag": "upload.file",
+  "expect_keys": [
+    "_",
+    "type",
+    "mtime",
+    "bytes"
+  ]
+}
